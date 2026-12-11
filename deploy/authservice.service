@@ -1,0 +1,40 @@
+# systemd unit: run the API directly on the VM (alternative to Docker).
+# Install: sudo cp authservice.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#          sudo systemctl enable --now authservice
+# Secrets: put them in /etc/authservice/authservice.env (chmod 600, owner root), see authservice.env.example.
+[Unit]
+Description=AuthService authentication microservice
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=authservice
+Group=authservice
+WorkingDirectory=/opt/authservice/current
+ExecStart=/usr/bin/dotnet /opt/authservice/current/AuthService.Api.dll
+EnvironmentFile=/etc/authservice/authservice.env
+Environment=ASPNETCORE_ENVIRONMENT=Production
+Environment=ASPNETCORE_URLS=http://127.0.0.1:8080
+Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+SyslogIdentifier=authservice
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/authservice
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

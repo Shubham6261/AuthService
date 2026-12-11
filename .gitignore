@@ -1,0 +1,33 @@
+# Build output
+bin/
+obj/
+publish/
+out/
+artifacts/
+
+# Tests / coverage
+TestResults/
+coverage/
+*.coverage
+*.cobertura.xml
+coverage-report/
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.swp
+.DS_Store
+
+# Local databases and secrets
+*.db
+*.db-shm
+*.db-wal
+.env
+appsettings.*.local.json
+secrets.json
+*.pfx
+*.pem
+*.key
