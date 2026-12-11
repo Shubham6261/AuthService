@@ -172,6 +172,15 @@ public static class ApiServiceCollectionExtensions
                 failureStatus: null,
                 tags: ["ready"]));
         }
+
+        if (!string.IsNullOrWhiteSpace(configuration["Mongo:ConnectionString"]))
+        {
+            checks.Add(new Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckRegistration(
+                "mongodb",
+                sp => new MongoHealthCheck(sp.GetRequiredService<MongoDB.Driver.IMongoDatabase>()),
+                failureStatus: null,
+                tags: ["ready"]));
+        }
     }
 
     private static void AddOpenTelemetry(IServiceCollection services, IConfiguration configuration, IHostEnvironment environment)

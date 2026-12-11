@@ -6,9 +6,15 @@ so those services can check tokens on their own.
 
 Author: **Shubham Sharma**. License: MIT.
 
-> Status: code complete, **232 automated tests passing (153 unit + 79 integration), 93.3% line coverage,
-> 80.3% branch coverage**, build has 0 warnings with warnings-as-errors. Not deployed yet; the `deploy/` folder holds
-> ready-to-use (but so far unused) scripts for an Ubuntu VM.
+> Status: code complete, **239 automated tests passing (153 unit + 86 integration, of which 7 run against a real
+> SQL Server 2025 and MongoDB), 93.3% line coverage, 80% branch coverage**, build has 0 warnings with
+> warnings-as-errors. Runs locally with `./run-local.sh` on SQL Server + MongoDB. Not deployed yet; the `deploy/`
+> folder holds ready-to-use (but so far unused) scripts for an Ubuntu VM.
+
+**Polyglot persistence:** SQL Server is the source of truth for users, roles, refresh tokens, signing keys and the
+Data Protection key ring (relational, transactional, unique constraints). MongoDB stores the security audit trail
+(append-only, high volume, flexible details, automatic expiry with a TTL index). Redis (optional) holds the token
+denylist.
 
 ---
 
@@ -55,13 +61,13 @@ Author: **Shubham Sharma**. License: MIT.
 | 17 | Rate limiting | Built-in ASP.NET Core RateLimiter: global per IP + per-IP and per-email limits on login/register/forgot-password/token |
 | 18 | Hardening | HTTPS redirection + HSTS, security headers, CORS from config, request size limits, ProblemDetails (RFC 7807) everywhere, FluentValidation |
 | 19 | Observability | Serilog JSON logs, correlation id, OpenTelemetry traces + metrics (OTLP optional), `/health/live` and `/health/ready` |
-| 20 | Audit log | Table of security events (login ok/failed, lockout, password/MFA changes, token reuse, admin actions) + admin query API |
-| 21 | Database | EF Core 10; PostgreSQL migrations (applied on start only if a flag is set); SQLite for tests and no-Docker runs; admin seeded from env vars |
+| 20 | Audit log | Security events (login ok/failed, lockout, password/MFA changes, token reuse, admin actions) in **MongoDB** (indexes + TTL retention), written after the SQL commit; admin query API reads them back. Falls back to a SQL table when MongoDB is not configured |
+| 21 | Database | EF Core 10 on **SQL Server** (migrations applied on start when a flag is set, database created if missing); SQLite in-memory for the fast tests; admin seeded from config |
 | 22 | API docs | OpenAPI document + Scalar UI with the Bearer scheme configured |
 | 23 | Configuration | Options pattern with validation **on startup** (bad config = app refuses to start) |
 
 Also included: token revocation endpoint (RFC 7009, `/oauth/revoke`), Dockerfile (multi-stage, chiseled, non-root),
-docker-compose (API + Postgres + Redis + MailHog), nginx/systemd/deploy script for an Ubuntu VM, GitHub Actions CI.
+docker-compose (API + SQL Server + MongoDB + Redis + MailHog), `run-local.sh` (start/stop/status/logs), nginx/systemd/deploy script for an Ubuntu VM, GitHub Actions CI.
 
 ---
 
@@ -83,7 +89,8 @@ flowchart LR
         INF["AuthService.Infrastructure<br/>EF Core, repositories, JWT/keys,<br/>TOTP, hashing, email, cache"]
     end
 
-    PG[(PostgreSQL<br/>users, tokens, keys,<br/>audit, DataProtection keys)]
+    PG[(SQL Server<br/>users, roles, tokens, keys,<br/>DataProtection keys)]
+    MG[(MongoDB<br/>audit / security events<br/>TTL retention)]
     RD[(Redis<br/>jti / sid denylist,<br/>security stamps)]
     IDP[Google / GitHub]
     OTEL[OTLP collector]
@@ -94,6 +101,7 @@ flowchart LR
     INF --> APP
     API --> INF
     INF --> PG
+    INF --> MG
     INF --> RD
     API -->|OAuth code + PKCE| IDP
     API -.->|traces, metrics| OTEL
@@ -103,8 +111,8 @@ Request pipeline (order matters):
 
 `ForwardedHeaders -> CorrelationId -> Serilog request log -> ExceptionHandler/ProblemDetails -> SecurityHeaders -> HSTS -> HttpsRedirection -> Routing -> CORS -> (email peek for rate limit) -> RateLimiter -> Authentication -> Authorization -> Endpoint (+ FluentValidation filter)`
 
-**Stateless API:** no session state in memory. Everything that must be shared lives in PostgreSQL (users, refresh
-tokens, signing keys, Data Protection key ring) or Redis (revocation lists). Any instance can serve any request.
+**Stateless API:** no session state in memory. Everything that must be shared lives in SQL Server (users, refresh
+tokens, signing keys, Data Protection key ring), MongoDB (audit events) or Redis (revocation lists). Any instance can serve any request.
 
 ---
 
@@ -115,7 +123,8 @@ tokens, signing keys, Data Protection key ring) or Redis (revocation lists). Any
 | Runtime / SDK | .NET 10 (`net10.0`), C# 14 | SDK pinned in `global.json` to 10.0.404 with `rollForward: latestFeature`; built and tested with SDK **10.0.405** / runtime **10.0.16** |
 | Web | ASP.NET Core Minimal APIs | 10.0 |
 | ORM | EF Core | 10.0.16 |
-| Databases | PostgreSQL (Npgsql provider 10.0.4); SQLite for tests/local | Postgres 17 in compose |
+| Relational DB | SQL Server 2025 via `Microsoft.EntityFrameworkCore.SqlServer`; SQLite in-memory for fast tests | 10.0.16 |
+| Document DB | MongoDB via the official `MongoDB.Driver` (audit events) | 3.14.1, MongoDB 8 |
 | Cache | Redis via `Microsoft.Extensions.Caching.StackExchangeRedis` | 10.0.16, Redis 7 |
 | Tokens | `Microsoft.IdentityModel.JsonWebTokens` (RS256) | 8.25.0 |
 | Password hashing | ASP.NET Core Identity `PasswordHasher` (PBKDF2) | 10.0 |
@@ -144,6 +153,7 @@ auth-microservice/
 ├── Directory.Packages.props    # central package versions
 ├── dotnet-tools.json           # dotnet-ef, reportgenerator (local tools)
 ├── coverlet.runsettings        # coverage settings (excludes generated migrations)
+├── run-local.sh                # start / stop / status / logs for local runs (SQL Server + MongoDB)
 ├── Dockerfile, .dockerignore, docker-compose.yml, .env.example
 ├── .github/workflows/ci.yml    # restore, build, test + coverage, docker build
 ├── deploy/                     # nginx site, systemd unit, deploy.sh, env example, VM guide
@@ -159,7 +169,8 @@ auth-microservice/
 │   │   └── Dtos/, Options/, Common/ # requests/responses, options, Result/Error, telemetry
 │   ├── AuthService.Infrastructure/
 │   │   ├── Persistence/             # AuthDbContext, entity configs, repositories, UnitOfWork,
-│   │   │                            # DatabaseInitializer (migrate + seed), Migrations/ (Postgres)
+│   │   │                            # DatabaseInitializer (migrate + seed + Mongo indexes), Migrations/ (SQL Server)
+│   │   ├── Auditing/                # MongoAuditLogRepository, AuditEventDocument, indexes, MongoOptions
 │   │   ├── Tokens/                  # SigningKeyStore (rotation), JwtTokenService, revocation store
 │   │   ├── Security/                # IdentityPasswordHasher, TotpService, DataProtection protector
 │   │   └── Email/                   # Console + SMTP senders
@@ -167,11 +178,12 @@ auth-microservice/
 │       ├── Program.cs               # pipeline
 │       ├── Endpoints/               # Auth, Mfa, Users, Admin, OAuth, WellKnown, ExternalAuth
 │       ├── Security/                # JwtBearer setup, rate limiting, security headers, policies
-│       ├── Observability/           # correlation id, health writer, Redis health check
+│       ├── Observability/           # correlation id, health writer, Redis + MongoDB health checks
 │       └── Configuration/, Http/    # options, DI wiring, OpenAPI, ProblemDetails mapping, validation filter
 └── tests/
     ├── AuthService.UnitTests/        # 153 tests
-    └── AuthService.IntegrationTests/ # 79 tests (WebApplicationFactory + SQLite in-memory)
+    └── AuthService.IntegrationTests/ # 86 tests: 79 on SQLite in-memory + 7 on real SQL Server/MongoDB
+        └── RealInfrastructure/      # Category=RealInfrastructure, skipped when the servers are not reachable
 ```
 
 ---
@@ -189,39 +201,77 @@ export DOTNET_ROOT=~/.dotnet PATH=~/.dotnet:$PATH
 dotnet --version   # 10.0.4xx
 ```
 
-### Option A: without Docker (SQLite + in-memory cache)
+### Option A: local SQL Server + MongoDB (`./run-local.sh`, recommended)
 
-`appsettings.Development.json` already switches to SQLite, the console email sender and an in-memory cache.
+Expected local servers (both in Docker):
+
+| Store | Address | Notes |
+|---|---|---|
+| SQL Server 2025 Developer | `localhost,1433`, user `sa` | database `AuthService` is created by the migrations on first start |
+| MongoDB | `mongodb://localhost:27017` (no auth) | database `authservice`, collection `audit_events` |
+
+`appsettings.Development.json` points at both (no password in it). **The SQL password is never committed.** Give it
+to the app once, in one of these ways (highest priority last):
 
 ```bash
-dotnet tool restore
-dotnet run --project src/AuthService.Api --launch-profile http
-# API:      http://localhost:5080
-# API docs: http://localhost:5080/scalar   (OpenAPI JSON at /openapi/v1.json)
+# 1. user-secrets (recommended; stored in ~/.microsoft/usersecrets/auth-service-shubham/secrets.json, outside the repo)
+dotnet user-secrets set "Database:Password" "<sa password>" --project src/AuthService.Api
+# 2. or a git-ignored file: src/AuthService.Api/appsettings.Local.json  ->  { "Database": { "Password": "<sa password>" } }
+# 3. or an environment variable
+export Database__Password='<sa password>'
 ```
 
-Emails (verification/reset links) are printed to the console log in Development.
-A dev admin is seeded: `admin@example.com` / `CHANGE-ME-Placeholder-1!` (placeholder, dev only).
-
-### Option B: with Docker (PostgreSQL + Redis + MailHog)
+The connection string and the password are combined at startup (`SqlConnectionStringBuilder`), so the connection
+string itself never contains a secret. Then:
 
 ```bash
-cp .env.example .env        # set POSTGRES_PASSWORD and SEED_ADMIN_PASSWORD at least
+./run-local.sh            # build, start in the background on http://localhost:5080, wait until healthy
+./run-local.sh status     # pid + /health/ready
+./run-local.sh logs       # follow logs/authservice.log
+./run-local.sh stop       # stop it
+./run-local.sh restart
+./run-local.sh fg         # run in the foreground instead (Ctrl+C to stop)
+```
+
+| URL | What |
+|---|---|
+| http://localhost:5080/ | landing JSON with links |
+| http://localhost:5080/scalar/ | interactive API reference (OpenAPI JSON at `/openapi/v1.json`) |
+| http://localhost:5080/health | all checks (SQL Server, MongoDB, Redis if configured) |
+| http://localhost:5080/health/live, `/health/ready` | liveness / readiness |
+| http://localhost:5080/.well-known/openid-configuration | discovery (and `/.well-known/jwks.json`) |
+
+On startup the API applies EF Core migrations (creates the `AuthService` database if needed), seeds roles and the
+dev admin, and creates the MongoDB indexes. Emails (verification/reset links) are printed to the log in
+Development. Dev admin: `admin@example.com` / `CHANGE-ME-Placeholder-1!` (placeholder, dev only).
+
+*Why nothing listened on 5080 before:* the API only runs while a `dotnet run` process is alive; earlier it was only
+started for short smoke tests. `run-local.sh` keeps it running in the background (pid in `.run/`, log in `logs/`,
+both git-ignored).
+
+### Option B: full stack in Docker (SQL Server + MongoDB + Redis + MailHog)
+
+```bash
+cp .env.example .env        # set MSSQL_SA_PASSWORD and SEED_ADMIN_PASSWORD at least
 docker compose up --build
 # API:     http://localhost:8080   (Scalar at /scalar)
 # MailHog: http://localhost:8025   (see the verification emails)
 ```
 
-Migrations are applied on start (`Database__MigrateOnStartup=true` in compose).
+Migrations are applied on start (`Database__MigrateOnStartup=true` in compose). The compose stack does not publish
+1433/27017, so it does not clash with SQL Server / MongoDB containers you already run.
 
-> Docker was not available on the machine where this was built, so the Dockerfile and compose file are written to
-> standard patterns but have not been run locally. CI builds the Docker image on every push.
+> The compose stack has not been run end to end yet; the image uses the `noble-chiseled-extra` variant because
+> `Microsoft.Data.SqlClient` needs ICU (it refuses globalization-invariant mode). CI builds the image on every push.
 
 ### Useful commands
 
 ```bash
 dotnet build                                   # 0 warnings expected (warnings are errors)
-dotnet test                                    # all tests, no Docker needed
+dotnet test                                    # all tests (real-infrastructure ones skip themselves if the servers are down)
+dotnet test --filter Category!=RealInfrastructure   # only the fast, self-contained tests
+dotnet test --filter Category=RealInfrastructure    # only the SQL Server + MongoDB tests
+# New migration (design-time factory targets SQL Server; override with AUTHSERVICE_DESIGN_CONNECTION):
 dotnet ef migrations add <Name> -p src/AuthService.Infrastructure -s src/AuthService.Infrastructure -o Persistence/Migrations
 ```
 
@@ -231,14 +281,19 @@ dotnet ef migrations add <Name> -p src/AuthService.Infrastructure -s src/AuthSer
 
 All settings use the options pattern and are **validated at startup** (`ValidateDataAnnotations` + `ValidateOnStart`).
 In environment variables use `__` for nesting, e.g. `Jwt__Issuer`. Secrets go in environment variables or
-`dotnet user-secrets`, never in git. `appsettings.Development.json` contains placeholders only.
+`dotnet user-secrets` (Development), or the git-ignored `appsettings.Local.json`, never in git.
+`appsettings.Development.json` contains placeholders only.
 
 | Key (env var form) | Default | Meaning |
 |---|---|---|
-| `ConnectionStrings__Database` | (empty) | Postgres or SQLite connection string |
+| `ConnectionStrings__Database` | (empty) | SQL Server (or SQLite) connection string, without the password |
+| `Database__Password` | (empty) | SQL Server password, merged into the connection string at startup (keep it in user-secrets / env) |
 | `ConnectionStrings__Redis` | (empty) | Redis connection; empty = in-memory cache (single instance only) |
-| `Database__Provider` | `Postgres` | `Postgres` or `Sqlite` |
-| `Database__MigrateOnStartup` | `false` | Apply migrations (Postgres) / create schema (SQLite) on start |
+| `Database__Provider` | `SqlServer` | `SqlServer` or `Sqlite` (SQLite is for tests) |
+| `Database__MigrateOnStartup` | `false` (`true` in Development) | Apply migrations, creating the database if needed (SQL Server) / create schema (SQLite) on start |
+| `Mongo__ConnectionString` | (empty; `mongodb://localhost:27017` in Development) | MongoDB for audit events; empty = audit events go to the SQL `audit_logs` table |
+| `Mongo__Database` / `Mongo__AuditCollection` | `authservice` / `audit_events` | |
+| `Mongo__AuditRetentionDays` | `365` | TTL index: MongoDB deletes older audit events automatically |
 | `Jwt__Issuer` | `https://auth.shubhamserver.in` | `iss` claim and base URL in discovery |
 | `Jwt__Audience` | `shubhamserver-api` | `aud` claim |
 | `Jwt__AccessTokenLifetimeMinutes` | `15` | Access token lifetime |
@@ -378,7 +433,9 @@ curl -X POST $B/oauth/revoke -d token=<refresh_token>
 curl $B/.well-known/openid-configuration
 curl $B/.well-known/jwks.json
 curl $B/health/live      # process is up (no dependency checks)
-curl $B/health/ready     # database (+ Redis when configured) reachable
+curl $B/health/ready     # SQL Server + MongoDB (+ Redis when configured) reachable
+curl $B/health           # every check with details
+curl $B/                 # landing JSON with links
 ```
 
 ---
@@ -392,7 +449,7 @@ sequenceDiagram
     autonumber
     participant C as Client
     participant A as AuthService
-    participant DB as PostgreSQL
+    participant DB as SQL Server
     C->>A: POST /api/v1/auth/login {email, password}
     A->>A: RateLimiter (global IP, login IP, login email)
     A->>DB: find user by normalized email
@@ -422,7 +479,7 @@ sequenceDiagram
     participant U as Legit client
     participant X as Attacker (stole RT1)
     participant A as AuthService
-    participant DB as PostgreSQL
+    participant DB as SQL Server
     participant R as Redis
     U->>A: refresh RT1
     A->>DB: RT1 active? yes -> mark consumed, create RT2 (same family)
@@ -574,6 +631,22 @@ in the database too. In a bigger setup these would move to Azure Key Vault or an
 ones. Services return `Result<T>`; the API maps them to ProblemDetails. Exceptions are kept for real bugs and are
 turned into a generic 500 by the global exception handler (no stack traces leak).
 
+**Polyglot persistence: SQL Server for state, MongoDB for the audit trail.** Users, roles, refresh tokens and keys
+need transactions, foreign keys, unique constraints (one account per email) and optimistic concurrency (refresh
+rotation), which is what a relational database is for. Audit events are different: append-only, written on almost
+every request, read rarely (by admins, filtered by user or event type), with free-form details and a retention
+period. MongoDB fits that: cheap inserts, a TTL index deletes old events with no cleanup job, and the audit volume
+never bloats or locks the transactional tables. The application layer only sees `IAuditLogRepository`, so the
+store is a configuration choice (without `Mongo:ConnectionString` the SQL table is used, which keeps tests simple).
+
+**Audit writes happen after the SQL commit, and never fail the request.** Two databases cannot share a transaction
+(no distributed transaction here). Events are buffered per request and inserted in one batch only after
+`SaveChanges` succeeds, so there is never an audit record for a change that was rolled back. If MongoDB is down, the
+login still works and the event is written to the error log instead; readiness reports MongoDB as unhealthy. The
+trade-off: an event can be lost if the process dies between the commit and the insert. If the audit trail had to be
+complete (compliance), I would add a transactional outbox: write the event to an SQL outbox table in the same
+transaction, and let a background worker copy it to MongoDB.
+
 **Minimal APIs + services instead of MediatR.** The use cases are straightforward; a plain service per area keeps
 the code easy to read and debug. MediatR/CQRS can be introduced if cross-cutting pipelines grow.
 
@@ -588,7 +661,7 @@ the code easy to read and debug. MediatR/CQRS can be introduced if cross-cutting
 | V4 Access control | Deny by default (default policy requires a user token); permission-based policies; admin cannot lock themselves or drop their own Admin role; machine tokens cannot call user endpoints |
 | V5 Validation | FluentValidation on every body; request size limit; JSON only (OAuth endpoints form only, otherwise 415) |
 | V6 Cryptography | RS256 (2048-bit RSA) with `kid`; only RS256 accepted (no `alg: none`, no HS/RS confusion); CSPRNG for every token; constant-time comparisons; secrets encrypted at rest |
-| V7 Errors and logging | RFC 7807 everywhere; no stack traces to clients; structured JSON logs; audit table; tokens never logged (outside the Development console email sender) |
+| V7 Errors and logging | RFC 7807 everywhere; no stack traces to clients; structured JSON logs; audit trail (MongoDB); tokens never logged (outside the Development console email sender) |
 | V8 Data protection | `Cache-Control: no-store` on API responses; only hashes of tokens stored |
 | V9 Communications | HTTPS redirection, HSTS (1 year), TLS at nginx (TLS 1.2/1.3) |
 | V13 API | CORS allow-list, no credentials mode; rate limiting with 429 + `Retry-After` |
@@ -603,7 +676,7 @@ protected by `state`, `SameSite=Lax`, `HttpOnly` and `Secure`.
 ## 11. Scaling story
 
 - **Horizontal scaling:** the API is stateless; run N containers behind nginx or a load balancer. No sticky sessions.
-- **Key distribution:** signing keys live in Postgres; each instance caches them for 60 s. A token with an unknown
+- **Key distribution:** signing keys live in SQL Server; each instance caches them for 60 s. A token with an unknown
   `kid` (rotation on another node) triggers a throttled reload (at most every 10 s, so random `kid`s cannot hammer
   the DB). Retired keys stay in JWKS for 24 h.
 - **Downstream services** validate JWTs locally with JWKS (no call to us per request). They call introspection only
@@ -631,17 +704,18 @@ dotnet test --collect:"XPlat Code Coverage" --settings coverlet.runsettings --re
 dotnet reportgenerator -reports:"TestResults/**/coverage.cobertura.xml" -targetdir:coverage-report -reporttypes:"Html;TextSummary"
 ```
 
-Latest run (.NET SDK 10.0.405, runtime 10.0.16, macOS arm64):
+Latest run (.NET SDK 10.0.405, runtime 10.0.16, macOS arm64, SQL Server 2025 + MongoDB running locally):
 
 | Suite | Tests | Result |
 |---|---|---|
-| Unit | 153 | all passed |
-| Integration | 79 | all passed |
-| **Total** | **232** | **0 failed, 0 skipped** |
+| Unit (SQLite in-memory) | 153 | all passed |
+| Integration, fast (TestServer + SQLite in-memory) | 79 | all passed |
+| Integration, real infrastructure (TestServer + SQL Server 2025 + MongoDB) | 7 | all passed |
+| **Total** | **239** | **0 failed, 0 skipped** |
 
 Coverage (coverlet, merged with ReportGenerator, generated EF migrations excluded):
-**93.3% line, 80.3% branch, 95.6% method.** Per assembly (line): Domain 97.6%, Application 93.3%,
-Api 92.7%, Infrastructure 92.1%.
+**93.3% line, 80% branch, 95.7% method.** Per assembly (line): Domain 97.7%, Application 93.3%,
+Api 92.7%, Infrastructure 92.2%.
 
 **Strategy**
 
@@ -657,8 +731,17 @@ Api 92.7%, Infrastructure 92.1%.
   limiting (429 + `Retry-After`), discovery + verifying our JWT with only the JWKS (like a downstream service),
   introspection, client credentials, revocation, external login (challenge redirect contains PKCE + state; the
   provider step is replaced by a fake handler), health, security headers, CORS, correlation id, OpenAPI.
-- **No Docker or real Postgres/Redis is needed for tests.** The Postgres migration is generated with EF Core 10 but
-  is not executed by the test suite (SQLite uses `EnsureCreated`).
+- *Real-infrastructure tests* (`tests/AuthService.IntegrationTests/RealInfrastructure`, trait
+  `Category=RealInfrastructure`) boot the same API on **real SQL Server and MongoDB**. Each run creates throw-away
+  databases (`AuthService_IT_<id>`, `authservice_it_<id>`) and drops them afterwards. They check that the SQL Server
+  migrations create the database and seed the admin; the full register → login → refresh → reuse → logout flow on
+  SQL Server; that audit events land in MongoDB (not SQL), with standard UUIDs and BSON dates, and that the admin
+  endpoint reads and filters them; the MongoDB indexes and the TTL value; `/health/ready` with both checks; SQL
+  Server unique-index errors (2601/2627) mapped to `UniqueConstraintException`; and 8 concurrent registrations of the
+  same email creating exactly one user.
+- **They skip themselves** (custom `[RealInfrastructureFact]`) when a server is not reachable or no SQL password is
+  available, so `dotnet test` stays green anywhere. Settings: `AUTHSERVICE_IT_SQL_PASSWORD` (or the API's
+  user-secret `Database:Password`), optional `AUTHSERVICE_IT_SQL` and `AUTHSERVICE_IT_MONGO`.
 
 ---
 
@@ -674,8 +757,8 @@ Nothing has been deployed yet; no Azure resources are created by this repo.
 - `deploy/deploy.sh docker|systemd`: build + start with Docker Compose, or publish to a timestamped release folder,
   switch a symlink, restart, wait for `/health/ready`, roll back automatically if it does not become healthy.
 
-Production checklist: real SMTP, `Security__KnownProxies__0=127.0.0.1` (behind nginx), strong `POSTGRES_PASSWORD`,
-`Seed__AdminPassword` removed after first start, Redis persistence, backups of Postgres (contains the encrypted
+Production checklist: real SMTP, `Security__KnownProxies__0=127.0.0.1` (behind nginx), strong SQL Server password (`Database__Password`),
+`Seed__AdminPassword` removed after first start, Redis persistence, backups of SQL Server (contains the encrypted
 keys and the Data Protection key ring, so treat backups as secrets).
 
 ---
@@ -685,12 +768,12 @@ keys and the Data Protection key ring, so treat backups as secrets).
 **About this project**
 
 1. **Walk me through the architecture.** Four projects (Clean Architecture): Domain (entities and rules such as
-   lockout and token state), Application (use cases, DTOs, validators, interfaces), Infrastructure (EF Core,
-   repositories, JWT and key management, TOTP, email, Redis) and Api (minimal APIs, middleware, auth). Dependencies
+   lockout and token state), Application (use cases, DTOs, validators, interfaces), Infrastructure (EF Core on
+   SQL Server, MongoDB audit store, JWT and key management, TOTP, email, Redis) and Api (minimal APIs, middleware, auth). Dependencies
    point inward, so the core logic is testable without HTTP or a real database.
 2. **What happens when a user logs in?** Rate limit check, user lookup by normalized email, PBKDF2 verification (or a
    dummy one), lockout bookkeeping, email-verified check, MFA challenge if enabled, otherwise a 15-minute RS256 access
-   token plus a 7-day opaque refresh token whose SHA-256 hash is stored, and an audit row.
+   token plus a 7-day opaque refresh token whose SHA-256 hash is stored, and an audit event (MongoDB).
 3. **How does refresh-token reuse detection work?** Each refresh consumes the token and issues a new one in the same
    family. If a consumed token is presented again, someone has a copy, so all tokens in the family are revoked and
    the session id is denylisted for access tokens too. Both the attacker and the user must sign in again.
@@ -736,18 +819,55 @@ keys and the Data Protection key ring, so treat backups as secrets).
 16. **How did you test time-based logic?** Everything takes `TimeProvider`; tests inject `FakeTimeProvider` and
     advance it to expire tokens, end lockouts, step TOTP codes and age signing keys. JWT lifetime validation also
     uses the injected clock through a custom `LifetimeValidator`.
-17. **How do tests run without Docker?** SQLite in-memory (shared-cache, kept alive by an open connection), an
-    in-memory `IDistributedCache`, `WebApplicationFactory` for the HTTP pipeline, a capturing email sender, and a
-    fake handler in place of the Google/GitHub cookie step.
+17. **How do tests run without Docker?** The fast suites use SQLite in-memory (shared-cache, kept alive by an open
+    connection), an in-memory `IDistributedCache`, `WebApplicationFactory` for the HTTP pipeline, a capturing email
+    sender, and a fake handler in place of the Google/GitHub cookie step. A separate category runs the same API on
+    real SQL Server and MongoDB and skips itself when they are not running.
 18. **What would break first under load, and how would you scale it?** `/login` CPU (PBKDF2 is slow on purpose),
-    then the database. Scale instances horizontally (stateless), use a managed Postgres with read replicas for admin
-    queries, Redis for revocation, and move rate limiting to the gateway for global limits.
+    then the database. Scale instances horizontally (stateless), use Azure SQL / SQL Server with read replicas for admin
+    queries, a MongoDB replica set (or Atlas) for the audit trail, Redis for revocation, and move rate limiting to the gateway for global limits.
 19. **How do you do observability?** Serilog JSON logs with a correlation id on every line, OpenTelemetry traces and
     metrics (custom counters: logins, lockouts, tokens issued, refresh reuse) exported over OTLP, liveness/readiness
-    health checks, and a database audit log for security events.
+    health checks, and a MongoDB audit trail for security events.
 20. **What did you do to harden the HTTP layer?** HTTPS redirection, HSTS, strict CSP and other security headers,
     CORS allow-list, request body limit, ProblemDetails with no stack traces, forwarded headers trusted only from
     known proxies, `no-store` caching, and a non-root chiseled container image.
+
+**Data stores (SQL Server + MongoDB)**
+
+38. **Why two databases? Isn't that over-engineering?** Each store does what it is best at. Account data needs
+    transactions, unique constraints and concurrency control (SQL Server). The audit trail is append-only, high
+    volume, rarely read, has a retention period and loosely structured details (MongoDB with a TTL index). Keeping
+    audit writes out of SQL Server also keeps the transactional tables small and their locks short. The code depends
+    only on `IAuditLogRepository`, so a single-database setup still works by configuration.
+39. **How do you keep SQL Server and MongoDB consistent without a distributed transaction?** I don't use 2PC. The
+    audit events are buffered during the request and inserted after the SQL commit, so a rolled-back change never
+    produces an event. A MongoDB failure is logged and does not fail the login. If every event had to be guaranteed,
+    I would use a transactional outbox (same SQL transaction, background relay to MongoDB, idempotent by event id).
+40. **Which MongoDB indexes did you create and why?** `{userId: 1, occurredAt: -1}` for "this user's history, newest
+    first"; `{eventType: 1, occurredAt: -1}` for "all lockouts / token reuse events"; and a TTL index on
+    `occurredAt` (`expireAfterSeconds` = retention) so MongoDB deletes old events itself. They are created
+    idempotently at startup and checked by a test against a real MongoDB.
+41. **How are GUIDs and dates stored in MongoDB?** GUIDs as standard BSON UUIDs (binary subtype 4, set explicitly with
+    `GuidRepresentation.Standard`) so any driver or `mongosh` reads them the same way; times as BSON UTC dates, which
+    the TTL index requires.
+42. **How do you handle the database password?** It is never in the repo or in the connection string in config. The
+    connection string has no password; `Database:Password` comes from `dotnet user-secrets` in development, a
+    git-ignored `appsettings.Local.json`, or an environment variable / secret store in production, and is merged
+    with `SqlConnectionStringBuilder` at startup.
+43. **How does the schema get created on SQL Server?** EF Core migrations (one SQL Server migration set).
+    `Database.Migrate()` creates the database if it does not exist and applies pending migrations at startup when
+    `Database:MigrateOnStartup` is on (dev and simple deployments). In larger setups I would run the migration
+    as a separate pipeline step (`dotnet ef migrations bundle`) and keep the flag off.
+44. **How do you translate SQL Server errors?** The unit of work catches `DbUpdateException` and checks the inner
+    `SqlException.Number`: 2601/2627 (unique index / constraint) become a domain-level `UniqueConstraintException`,
+    used for example when two registrations of the same email race. `DbUpdateConcurrencyException` becomes a
+    concurrency conflict (refresh-token rotation race). The SQL Server provider also has `EnableRetryOnFailure` for
+    transient errors.
+45. **How do you test against real databases without making the test suite fragile?** A separate test category
+    (`Category=RealInfrastructure`) uses throw-away databases per run and drops them afterwards. A custom `[Fact]`
+    attribute checks that the servers are reachable and skips the tests with a clear reason if they are not, so CI
+    and laptops without the servers still get a green, fast run. The next step would be Testcontainers in CI.
 
 **Auth concepts**
 
@@ -790,7 +910,7 @@ keys and the Data Protection key ring, so treat backups as secrets).
 34. **Roles vs permissions (RBAC)?** Roles are groupings for people; permissions are what code checks. Checking
     permissions (`users:read`) instead of role names means new roles need no code changes.
 35. **What does "stateless" really mean here?** No request depends on memory of a specific instance. State exists, in
-    shared stores (Postgres/Redis), so instances can be added, removed or restarted freely.
+    shared stores (SQL Server/MongoDB/Redis), so instances can be added, removed or restarted freely.
 36. **What is clock skew and why allow it?** Servers' clocks differ slightly; a small tolerance (30 s) avoids
     rejecting fresh tokens as "not yet valid" or just-expired tokens on another node.
 37. **Why email verification before login?** It proves ownership of the address, prevents accounts being squatted
@@ -809,8 +929,11 @@ Honest limitations (by design or not yet done):
   handlers, but no test talks to real Google/GitHub (that needs real client ids and a browser).
 - **Rate limits are per instance** (in-memory). See the scaling section.
 - **Emails are sent inline** in the request. Failures are logged and don't break the flow, but nothing retries them.
-- **Docker image and compose file were not run locally** (no Docker on the build machine); CI builds the image.
-- **The Postgres migration is generated but not exercised by the tests**, which use SQLite.
+- **The compose stack has not been run end to end**; the local SQL Server and MongoDB used for development and the
+  real-infrastructure tests are separate containers. CI builds the image.
+- **Audit events can be lost** if the process dies between the SQL commit and the MongoDB insert, or while MongoDB
+  is down (they are then only in the error log). A transactional outbox would close this gap.
+- **CI does not start SQL Server/MongoDB**, so the 7 real-infrastructure tests are skipped there.
 
 Future improvements:
 
@@ -822,5 +945,5 @@ Future improvements:
 - Full OIDC provider (authorization endpoint, ID tokens, consent), e.g. by adopting OpenIddict.
 - Absolute session lifetime for refresh-token families and a "devices / sessions" API for users.
 - Distributed rate limiting (Redis) and per-tenant limits; CAPTCHA after repeated failures.
-- Testcontainers-based tests against real PostgreSQL and Redis in CI; load tests (k6).
+- Testcontainers (SQL Server, MongoDB, Redis) in CI so the real-infrastructure tests also run there; load tests (k6).
 - Helm chart / Azure Container Apps deployment, blue-green releases.

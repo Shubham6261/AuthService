@@ -13,6 +13,12 @@ using Serilog.Formatting.Compact;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Optional, git-ignored local overrides (e.g. the SQL Server password) for people who prefer a file to user-secrets.
+// Environment variables and command-line arguments are re-added so they still win over it.
+builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true, reloadOnChange: false)
+    .AddEnvironmentVariables()
+    .AddCommandLine(args);
+
 // Structured JSON logs to stdout (12-factor): Docker / systemd / any log shipper can collect them.
 builder.Services.AddSerilog((services, logger) => logger
     .ReadFrom.Configuration(builder.Configuration)
@@ -79,6 +85,31 @@ app.MapAdminEndpoints();
 app.MapOAuthEndpoints();
 app.MapWellKnownEndpoints();
 
+// GET / : a small landing document so opening the base URL in a browser shows where to go.
+app.MapGet("/", (HttpContext ctx) =>
+{
+    var docs = app.Environment.IsDevelopment() || security.EnableApiDocs;
+    var baseUrl = $"{ctx.Request.Scheme}://{ctx.Request.Host}";
+    return Results.Ok(new
+    {
+        service = "AuthService",
+        status = "running",
+        environment = app.Environment.EnvironmentName,
+        links = new Dictionary<string, string?>
+        {
+            ["apiReference"] = docs ? $"{baseUrl}/scalar/" : null,
+            ["openApi"] = docs ? $"{baseUrl}/openapi/v1.json" : null,
+            ["health"] = $"{baseUrl}/health",
+            ["liveness"] = $"{baseUrl}/health/live",
+            ["readiness"] = $"{baseUrl}/health/ready",
+            ["openidConfiguration"] = $"{baseUrl}/.well-known/openid-configuration",
+            ["jwks"] = $"{baseUrl}/.well-known/jwks.json",
+        },
+    });
+}).ExcludeFromDescription().AllowAnonymous();
+
+// /health: every registered check (database, MongoDB, Redis) with details, for people and dashboards.
+app.MapHealthChecks("/health", new HealthCheckOptions { ResponseWriter = HealthCheckResponseWriter.WriteAsync });
 app.MapHealthChecks("/health/live", new HealthCheckOptions { Predicate = _ => false, ResponseWriter = HealthCheckResponseWriter.WriteAsync });
 app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = c => c.Tags.Contains("ready"), ResponseWriter = HealthCheckResponseWriter.WriteAsync });
 

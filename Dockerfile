@@ -16,7 +16,7 @@ RUN dotnet publish src/AuthService.Api/AuthService.Api.csproj -c Release -o /app
 
 # ---------- runtime ----------
 # Chiseled Ubuntu image: no shell, no package manager, runs as non-root ("app", uid 1654) by default.
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled-extra AS runtime
 WORKDIR /app
 COPY --from=build /app/publish .
 ENV ASPNETCORE_URLS=http://+:8080 \

@@ -37,7 +37,7 @@ public static class DependencyInjection
                 o.IterationCount = configuration.GetValue("PasswordHashing:IterationCount", 210_000);
             });
 
-        // Database: provider chosen by configuration (Postgres in production, SQLite for tests / no-Docker runs).
+        // Relational database: SQL Server (dev + production) or SQLite (tests / zero-dependency runs).
         services.AddDbContext<AuthDbContext>((sp, options) =>
         {
             var db = sp.GetRequiredService<IOptions<DatabaseOptions>>().Value;
@@ -47,7 +47,8 @@ public static class DependencyInjection
             }
             else
             {
-                options.UseNpgsql(db.ConnectionString, npgsql => npgsql.EnableRetryOnFailure(3));
+                // Retries transient SQL Server / Azure SQL errors (failover, throttling) automatically.
+                options.UseSqlServer(db.EffectiveConnectionString(), sql => sql.EnableRetryOnFailure(5));
             }
         });
 
@@ -58,7 +59,28 @@ public static class DependencyInjection
         services.AddScoped<IOneTimeTokenRepository, OneTimeTokenRepository>();
         services.AddScoped<IRecoveryCodeRepository, RecoveryCodeRepository>();
         services.AddScoped<IServiceClientRepository, ServiceClientRepository>();
-        services.AddScoped<IAuditLogRepository, AuditLogRepository>();
+
+        // Audit/security events: MongoDB when configured (polyglot persistence), otherwise the relational table.
+        var mongo = configuration.GetSection(Auditing.MongoOptions.SectionName).Get<Auditing.MongoOptions>() ?? new Auditing.MongoOptions();
+        services.AddOptions<Auditing.MongoOptions>().Bind(configuration.GetSection(Auditing.MongoOptions.SectionName)).ValidateDataAnnotations().ValidateOnStart();
+        if (mongo.IsConfigured)
+        {
+            services.AddSingleton<MongoDB.Driver.IMongoClient>(_ =>
+            {
+                var settings = MongoDB.Driver.MongoClientSettings.FromConnectionString(mongo.ConnectionString);
+                settings.ServerSelectionTimeout = TimeSpan.FromSeconds(5);
+                settings.ConnectTimeout = TimeSpan.FromSeconds(5);
+                settings.ApplicationName = "auth-service";
+                return new MongoDB.Driver.MongoClient(settings);
+            });
+            services.AddSingleton(sp => sp.GetRequiredService<MongoDB.Driver.IMongoClient>().GetDatabase(mongo.Database));
+            services.AddSingleton(sp => sp.GetRequiredService<MongoDB.Driver.IMongoDatabase>().GetCollection<Auditing.AuditEventDocument>(mongo.AuditCollection));
+            services.AddScoped<IAuditLogRepository, Auditing.MongoAuditLogRepository>();
+        }
+        else
+        {
+            services.AddScoped<IAuditLogRepository, AuditLogRepository>();
+        }
 
         // Data Protection key ring shared through the database, so any instance can decrypt what another encrypted.
         services.AddDataProtection()

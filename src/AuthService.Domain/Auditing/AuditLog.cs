@@ -20,6 +20,19 @@ public sealed class AuditLog
         OccurredAtUtc = nowUtc;
     }
 
+    /// <summary>Rebuilds an entry read back from a store (e.g. MongoDB) without re-applying the input limits.</summary>
+    public static AuditLog Rehydrate(Guid id, string eventType, Guid? userId, string? subject, string? ipAddress, string? userAgent, string? details, DateTime occurredAtUtc) => new()
+    {
+        Id = id,
+        EventType = eventType,
+        UserId = userId,
+        Subject = subject,
+        IpAddress = ipAddress,
+        UserAgent = userAgent,
+        Details = details,
+        OccurredAtUtc = occurredAtUtc,
+    };
+
     public Guid Id { get; private set; }
     public string EventType { get; private set; }
     public Guid? UserId { get; private set; }

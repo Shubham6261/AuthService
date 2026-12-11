@@ -1,5 +1,7 @@
-# Local full stack: API + PostgreSQL + Redis + MailHog (web UI at http://localhost:8025).
+# Local full stack: API + SQL Server 2025 + MongoDB + Redis + MailHog (web UI at http://localhost:8025).
 # Secrets come from a .env file next to this file (copy .env.example to .env). Never commit .env.
+# (If you already run SQL Server / MongoDB containers on 1433 / 27017, use ./run-local.sh instead; this stack does not
+#  publish those ports, so it does not clash with them.)
 services:
   api:
     build: .
@@ -8,10 +10,13 @@ services:
       - "8080:8080"
     environment:
       ASPNETCORE_ENVIRONMENT: Production
-      ConnectionStrings__Database: "Host=postgres;Port=5432;Database=authservice;Username=authservice;Password=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+      ConnectionStrings__Database: "Server=sqlserver,1433;Database=AuthService;User Id=sa;TrustServerCertificate=True;Encrypt=True"
+      Database__Password: "${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD in .env}"
       ConnectionStrings__Redis: "redis:6379,abortConnect=false"
-      Database__Provider: Postgres
+      Database__Provider: SqlServer
       Database__MigrateOnStartup: "true"
+      Mongo__ConnectionString: "mongodb://mongo:27017"
+      Mongo__Database: authservice
       Jwt__Issuer: "${JWT_ISSUER:-http://localhost:8080}"
       Account__FrontendBaseUrl: "${FRONTEND_BASE_URL:-http://localhost:3000}"
       Email__Provider: Smtp
@@ -28,22 +33,36 @@ services:
       ExternalAuth__GitHub__ClientSecret: "${GITHUB_CLIENT_SECRET:-}"
       OpenTelemetry__OtlpEndpoint: "${OTLP_ENDPOINT:-}"
     depends_on:
-      postgres:
+      sqlserver:
+        condition: service_healthy
+      mongo:
         condition: service_healthy
       redis:
         condition: service_healthy
     restart: unless-stopped
 
-  postgres:
-    image: postgres:17-alpine
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2025-latest
     environment:
-      POSTGRES_DB: authservice
-      POSTGRES_USER: authservice
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD in .env}"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - mssqldata:/var/opt/mssql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U authservice -d authservice"]
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -Q 'SELECT 1' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  mongo:
+    image: mongo:8
+    volumes:
+      - mongodata:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -69,5 +88,6 @@ services:
     restart: unless-stopped
 
 volumes:
-  pgdata:
+  mssqldata:
+  mongodata:
   redisdata:

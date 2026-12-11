@@ -26,10 +26,11 @@ public static class DatabaseInitializer
 
         if (dbOptions.MigrateOnStartup)
         {
-            if (dbOptions.Provider == DatabaseProvider.Postgres)
+            if (dbOptions.Provider == DatabaseProvider.SqlServer)
             {
+                // Creates the database if it does not exist, then applies pending migrations.
                 // EF Core takes a database lock during Migrate, so parallel instances do not race.
-                logger.LogInformation("Applying database migrations");
+                logger.LogInformation("Applying SQL Server migrations");
                 await db.Database.MigrateAsync(ct);
             }
             else
@@ -40,6 +41,22 @@ public static class DatabaseInitializer
 
         await SeedRolesAsync(db, logger, ct);
         await SeedAdminAsync(sp, db, logger, ct);
+
+        var mongo = sp.GetRequiredService<IOptions<Auditing.MongoOptions>>().Value;
+        if (mongo.IsConfigured)
+        {
+            var collection = sp.GetRequiredService<MongoDB.Driver.IMongoCollection<Auditing.AuditEventDocument>>();
+            try
+            {
+                await Auditing.MongoAuditIndexes.EnsureAsync(collection, mongo, ct);
+                logger.LogInformation("MongoDB audit indexes ensured on {Collection}", mongo.AuditCollection);
+            }
+            catch (Exception ex) when (ex is MongoDB.Driver.MongoException or TimeoutException)
+            {
+                // Do not block sign-in because the audit store is down; /health/ready reports it.
+                logger.LogError(ex, "Could not create MongoDB audit indexes");
+            }
+        }
     }
 
     private static async Task SeedRolesAsync(AuthDbContext db, ILogger logger, CancellationToken ct)

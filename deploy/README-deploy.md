@@ -16,7 +16,7 @@ sudo ufw allow OpenSSH && sudo ufw allow 'Nginx Full' && sudo ufw enable
 ```bash
 # Docker Engine + compose plugin: https://docs.docker.com/engine/install/ubuntu/
 git clone <your-repo-url> ~/auth-microservice && cd ~/auth-microservice
-cp .env.example .env && nano .env        # strong POSTGRES_PASSWORD, JWT_ISSUER=https://auth.shubhamserver.in, admin seed
+cp .env.example .env && nano .env        # strong MSSQL_SA_PASSWORD, JWT_ISSUER=https://auth.shubhamserver.in, admin seed
 ./deploy/deploy.sh docker
 ```
 
@@ -26,10 +26,12 @@ reachable through nginx, and remove the MailHog service in favour of a real SMTP
 ## 2b. Option B: systemd (no Docker)
 
 ```bash
-sudo apt -y install postgresql redis-server
+sudo apt -y install redis-server
 # .NET 10 runtime: https://learn.microsoft.com/dotnet/core/install/linux-ubuntu (or the dotnet-install script)
-sudo -u postgres psql -c "CREATE USER authservice WITH PASSWORD 'CHANGE_ME';"
-sudo -u postgres psql -c "CREATE DATABASE authservice OWNER authservice;"
+# SQL Server 2025 (Linux package or the mcr.microsoft.com/mssql/server:2025-latest container) bound to 127.0.0.1:1433,
+# and MongoDB 8 bound to 127.0.0.1:27017. Create a SQL login for the service (needs dbcreator for the first migration,
+# or create the AuthService database yourself and make the login db_owner of it):
+#   CREATE LOGIN authservice WITH PASSWORD = 'CHANGE_ME'; ALTER SERVER ROLE dbcreator ADD MEMBER authservice;
 sudo useradd --system --home /opt/authservice --shell /usr/sbin/nologin authservice
 sudo mkdir -p /etc/authservice /opt/authservice/releases
 sudo cp deploy/authservice.env.example /etc/authservice/authservice.env

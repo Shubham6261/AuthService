@@ -31,7 +31,7 @@ public sealed class AuthDbContext(DbContextOptions<AuthDbContext> options) : DbC
     {
         modelBuilder.ApplyConfigurationsFromAssembly(typeof(AuthDbContext).Assembly);
 
-        // Every DateTime is UTC. SQLite and Npgsql both return "Unspecified" kinds otherwise.
+        // Every DateTime is UTC. SQLite and SQL Server (datetime2) both return "Unspecified" kinds otherwise.
         var utc = new ValueConverter<DateTime, DateTime>(
             v => v.Kind == DateTimeKind.Utc ? v : DateTime.SpecifyKind(v, DateTimeKind.Utc),
             v => DateTime.SpecifyKind(v, DateTimeKind.Utc));

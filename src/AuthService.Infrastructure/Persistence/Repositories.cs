@@ -6,7 +6,7 @@ using AuthService.Domain.Tokens;
 using AuthService.Domain.Users;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
-using Npgsql;
+using Microsoft.Data.SqlClient;
 
 namespace AuthService.Infrastructure.Persistence;
 
@@ -147,7 +147,7 @@ internal sealed class AuditLogRepository(AuthDbContext db) : IAuditLogRepository
     }
 }
 
-internal sealed class UnitOfWork(AuthDbContext db) : IUnitOfWork
+internal sealed class UnitOfWork(AuthDbContext db, IAuditLogRepository? auditLog = null) : IUnitOfWork
 {
     public async Task SaveChangesAsync(CancellationToken ct)
     {
@@ -163,11 +163,18 @@ internal sealed class UnitOfWork(AuthDbContext db) : IUnitOfWork
         {
             throw new UniqueConstraintException("A unique constraint was violated.", ex);
         }
+
+        // Audit events kept outside the relational database (MongoDB) are written only after the commit succeeded.
+        if (auditLog is Auditing.IBufferedAuditLog buffered)
+        {
+            await buffered.FlushAsync(ct);
+        }
     }
 
     private static bool IsUniqueViolation(DbUpdateException ex) => ex.InnerException switch
     {
-        PostgresException pg => pg.SqlState == PostgresErrorCodes.UniqueViolation,
+        // 2601: duplicate key in unique index, 2627: unique/primary key constraint.
+        SqlException sql => sql.Number is 2601 or 2627,
         SqliteException sqlite => sqlite.SqliteErrorCode == 19 && sqlite.Message.Contains("UNIQUE", StringComparison.OrdinalIgnoreCase),
         _ => false,
     };

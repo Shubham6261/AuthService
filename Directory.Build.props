@@ -10,7 +10,8 @@
     <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <Deterministic>true</Deterministic>
-    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Microsoft.Data.SqlClient needs ICU (it refuses Globalization Invariant Mode), so the Docker image is the chiseled "extra" variant that ships ICU. -->
+    <InvariantGlobalization>false</InvariantGlobalization>
     <Authors>Shubham Sharma</Authors>
     <Product>AuthService</Product>
     <!-- CA1848/CA1873: LoggerMessage source generators are nice-to-have, not required for this service. -->

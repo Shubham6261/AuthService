@@ -31,3 +31,10 @@ secrets.json
 *.pfx
 *.pem
 *.key
+appsettings.Local.json
+appsettings.*.Local.json
+
+# run-local.sh runtime files
+.run/
+logs/
+*.log

@@ -4,7 +4,7 @@
 # Secrets: put them in /etc/authservice/authservice.env (chmod 600, owner root), see authservice.env.example.
 [Unit]
 Description=AuthService authentication microservice
-After=network-online.target postgresql.service redis-server.service
+After=network-online.target docker.service redis-server.service
 Wants=network-online.target
 
 [Service]
