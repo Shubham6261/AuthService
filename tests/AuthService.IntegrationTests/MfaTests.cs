@@ -108,4 +108,23 @@ public class MfaTests(AuthApiFactory factory) : IClassFixture<AuthApiFactory>
         response.StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
         (await response.JsonAsync()).GetProperty("code").GetString().ShouldBe("mfa.invalid_challenge");
     }
+
+    [Fact]
+    public async Task Guessing_the_code_to_disable_mfa_locks_the_account_with_403()
+    {
+        var (_, secret, _, session) = await EnrollAsync();
+
+        // Lockout:MaxFailedAttempts is 3 in the test factory.
+        for (var i = 0; i < 2; i++)
+        {
+            (await _client.PostAsync("/api/v1/mfa/disable", session.AccessToken, new { code = "000000" })).StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+        }
+
+        var locked = await _client.PostAsync("/api/v1/mfa/disable", session.AccessToken, new { code = "000000" });
+        locked.StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+        (await locked.JsonAsync()).GetProperty("code").GetString().ShouldBe("mfa.locked");
+
+        // The right code does not help while the lockout lasts.
+        (await _client.PostAsync("/api/v1/mfa/disable", session.AccessToken, new { code = Code(secret) })).StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+    }
 }
