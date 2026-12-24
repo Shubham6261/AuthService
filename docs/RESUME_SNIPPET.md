@@ -1,7 +1,7 @@
 # Resume snippet: AuthService (personal project)
 
 Draft bullets that describe only what is implemented and covered by automated tests in this repository
-(numbers from the latest local run: 239 tests passing, 93.3% line coverage). Not yet deployed; add a live URL
+(numbers from the latest local run: 247 tests passing, 93.5% line coverage; 25 Dec 2026). Not yet deployed; add a live URL
 only after deployment.
 
 **AuthService: authentication microservice** | C#, .NET 10, ASP.NET Core, EF Core, SQL Server, MongoDB, Redis, xUnit
@@ -14,7 +14,7 @@ only after deployment.
   lockout with anti-enumeration responses, and per-IP/per-email rate limiting.
 - Used polyglot persistence: SQL Server (EF Core migrations) as the source of truth for users, roles and tokens,
   and MongoDB for the security audit trail (written after the SQL commit, indexed by user/event type, TTL retention).
-- Wrote 239 automated tests (153 unit, 79 fast integration tests with WebApplicationFactory and in-memory SQLite,
-  plus 7 end-to-end tests against real SQL Server and MongoDB that skip when they are unavailable), reaching 93.3%
+- Wrote 247 automated tests (158 unit, 82 fast integration tests with WebApplicationFactory and in-memory SQLite,
+  plus 7 end-to-end tests against real SQL Server and MongoDB that skip when they are unavailable), reaching 93.5%
   line coverage; added Serilog JSON logging, OpenTelemetry, health checks, a multi-stage
   non-root Docker image and a GitHub Actions CI pipeline.

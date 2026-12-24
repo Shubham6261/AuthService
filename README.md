@@ -6,8 +6,8 @@ so those services can check tokens on their own.
 
 Author: **Shubham Sharma**. License: MIT.
 
-> Status: code complete, **239 automated tests passing (153 unit + 86 integration, of which 7 run against a real
-> SQL Server 2025 and MongoDB), 93.3% line coverage, 80% branch coverage**, build has 0 warnings with
+> Status: code complete, **247 automated tests passing (158 unit + 89 integration, of which 7 run against a real
+> SQL Server 2025 and MongoDB), 93.5% line coverage, 80.7% branch coverage**, build has 0 warnings with
 > warnings-as-errors. Runs locally with `./run-local.sh` on SQL Server + MongoDB. Not deployed yet; the `deploy/`
 > folder holds ready-to-use (but so far unused) scripts for an Ubuntu VM.
 
@@ -35,6 +35,7 @@ denylist.
 13. [Deployment (Azure Ubuntu VM + nginx + TLS)](#13-deployment-azure-ubuntu-vm--nginx--tls)
 14. [Interview Q&A](#14-interview-qa)
 15. [Known limitations and future improvements](#15-known-limitations-and-future-improvements)
+16. [How I used AI coding agents (Claude Code) to build this](#16-how-i-used-ai-coding-agents-claude-code-to-build-this)
 
 ---
 
@@ -46,19 +47,19 @@ denylist.
 | 2 | Password hashing | ASP.NET Core Identity `PasswordHasher` = PBKDF2-HMAC-SHA512, 210,000 iterations, random salt; auto re-hash on login when parameters change |
 | 3 | Email verification | Single-use, 24 h, random token; only its SHA-256 hash is stored; console sender (dev) or SMTP (MailKit) |
 | 4 | Login | Short-lived **RS256 JWT** access token (15 min) + opaque **refresh token** (7 days, stored hashed) |
-| 5 | Refresh rotation + reuse detection | Every refresh consumes the old token; replaying a used token revokes the whole session ("token family") |
+| 5 | Refresh rotation + reuse detection | Every refresh consumes the old token; replaying a used token revokes the whole session ("token family"). Sliding 7-day window plus an **absolute 30-day session lifetime** |
 | 6 | Logout / logout everywhere | Revokes the session's refresh tokens, denylists the access token (`jti`) and the session (`sid`) |
 | 7 | Access-token revocation | Redis (or in-memory) denylist of `jti`/`sid` + per-user **security stamp** checked on every request |
 | 8 | Forgot / reset password | Single-use 30 min hashed token; reset revokes every session and unlocks the account |
 | 9 | Change password | Needs the current password; ends every session |
-| 10 | MFA (TOTP, RFC 6238) | Enroll, confirm, login challenge, disable; 10 hashed recovery codes; replay protection; secret encrypted at rest |
+| 10 | MFA (TOTP, RFC 6238) | Enroll, confirm, login challenge, disable; 10 hashed recovery codes; replay protection; secret encrypted at rest; wrong codes (login and step-up: disable, new recovery codes) count towards the account lockout |
 | 11 | Account lockout | 5 failures (configurable), exponential cooldown (1, 2, 4... min, capped); generic errors so emails can't be enumerated |
 | 12 | RBAC | Roles hold permissions; endpoints require permissions via policies; admin API to list/lock/unlock users and assign/remove roles |
 | 13 | Google & GitHub login | OAuth 2.0 authorization code + **PKCE** + **state** via ASP.NET Core handlers; links or creates the local user, then issues our own tokens |
 | 14 | OIDC discovery + JWKS | `/.well-known/openid-configuration` and `/.well-known/jwks.json` with `kid`; key rotation keeps old keys published |
 | 15 | Introspection + userinfo | RFC 7662 `/oauth/introspect` (client-authenticated) and `/api/v1/users/me` |
 | 16 | Client credentials | `/oauth/token` with `client_credentials` and `refresh_token`; machine clients with hashed secrets; `password` grant deliberately refused |
-| 17 | Rate limiting | Built-in ASP.NET Core RateLimiter: global per IP + per-IP and per-email limits on login/register/forgot-password/token |
+| 17 | Rate limiting | Built-in ASP.NET Core RateLimiter: global per IP + per-IP and per-email limits on login/register/forgot-password/token/MFA step-up; the email is read from the body with or without `Content-Length` (chunked), and bodies over 16 KB on these endpoints get 413 |
 | 18 | Hardening | HTTPS redirection + HSTS, security headers, CORS from config, request size limits, ProblemDetails (RFC 7807) everywhere, FluentValidation |
 | 19 | Observability | Serilog JSON logs, correlation id, OpenTelemetry traces + metrics (OTLP optional), `/health/live` and `/health/ready` |
 | 20 | Audit log | Security events (login ok/failed, lockout, password/MFA changes, token reuse, admin actions) in **MongoDB** (indexes + TTL retention), written after the SQL commit; admin query API reads them back. Falls back to a SQL table when MongoDB is not configured |
@@ -157,7 +158,7 @@ auth-microservice/
 ├── Dockerfile, .dockerignore, docker-compose.yml, .env.example
 ├── .github/workflows/ci.yml    # restore, build, test + coverage, docker build
 ├── deploy/                     # nginx site, systemd unit, deploy.sh, env example, VM guide
-├── docs/RESUME_SNIPPET.md
+├── docs/                       # RESUME_SNIPPET.md, IMPROVEMENTS_2026-12-25.md (change log + talking points)
 ├── src/
 │   ├── AuthService.Domain/          # User, Role, RefreshToken, OneTimeToken, RecoveryCode,
 │   │                                # ExternalLogin, ServiceClient, AuditLog, SigningKey, LockoutPolicy
@@ -181,8 +182,8 @@ auth-microservice/
 │       ├── Observability/           # correlation id, health writer, Redis + MongoDB health checks
 │       └── Configuration/, Http/    # options, DI wiring, OpenAPI, ProblemDetails mapping, validation filter
 └── tests/
-    ├── AuthService.UnitTests/        # 153 tests
-    └── AuthService.IntegrationTests/ # 86 tests: 79 on SQLite in-memory + 7 on real SQL Server/MongoDB
+    ├── AuthService.UnitTests/        # 158 tests
+    └── AuthService.IntegrationTests/ # 89 tests: 82 on SQLite in-memory + 7 on real SQL Server/MongoDB
         └── RealInfrastructure/      # Category=RealInfrastructure, skipped when the servers are not reachable
 ```
 
@@ -297,7 +298,8 @@ In environment variables use `__` for nesting, e.g. `Jwt__Issuer`. Secrets go in
 | `Jwt__Issuer` | `https://auth.shubhamserver.in` | `iss` claim and base URL in discovery |
 | `Jwt__Audience` | `shubhamserver-api` | `aud` claim |
 | `Jwt__AccessTokenLifetimeMinutes` | `15` | Access token lifetime |
-| `Jwt__RefreshTokenLifetimeDays` | `7` | Refresh token lifetime |
+| `Jwt__RefreshTokenLifetimeDays` | `7` | Refresh token lifetime (sliding: each refresh issues a new 7-day token) |
+| `Jwt__SessionAbsoluteLifetimeDays` | `30` | Absolute session lifetime: after this the user must sign in again, however often the session was refreshed |
 | `Jwt__KeyRotationDays` | `90` | Auto-rotate signing key after N days (0 = off) |
 | `Jwt__RetiredKeyPublishHours` | `24` | How long a retired key stays in JWKS (must be > access token lifetime) |
 | `Jwt__KeyCacheSeconds` | `60` | Per-instance in-memory key cache |
@@ -497,6 +499,11 @@ Two parallel refreshes of the same token (e.g. two browser tabs) are handled by 
 the refresh-token row: one wins, the other gets `invalid_grant`, and the family is **not** revoked because that is
 not theft.
 
+**Absolute session lifetime.** Every refresh token stores `SessionStartedAtUtc` (the original sign-in), copied to
+each rotated token. A new token expires at `min(now + 7 days, sessionStart + 30 days)`, so a session that is refreshed
+every day still ends 30 days after the sign-in. Without this cap, anyone holding a valid refresh token (including
+an attacker who stole one and keeps rotating it before the user does) could keep the session alive forever.
+
 ### 8.3 External login (Google / GitHub) with PKCE and state
 
 ```mermaid
@@ -609,6 +616,18 @@ because every instance must see the same list immediately; an in-memory denylist
 
 **Short access tokens (15 min).** Limits the damage of a leaked token and bounds the size of the denylist.
 
+**Sliding + absolute session lifetime.** The 7-day refresh window is sliding (good UX: active users stay signed
+in), and the 30-day absolute cap forces a fresh sign-in (password + MFA) at least once a month (OWASP ASVS V3.3).
+The cap is computed when a token is created, so the refresh path needs no extra query or check: an old session
+simply has an expired token. Trade-off: one extra column (`SessionStartedAtUtc`) and a migration that backfills
+existing rows from `CreatedAtUtc`.
+
+**Brute-force protection on every TOTP check, not only at login.** A 6-digit code has 1,000,000 values. The login
+MFA step already counted wrong codes towards the lockout, but the step-up checks (disable MFA, regenerate recovery
+codes) did not, so a stolen access token could be used to guess the code and switch MFA off. All of them now share
+the same account lockout, and a locked account gets `403 mfa.locked`. Trade-off: an attacker with a stolen access
+token can lock the real user out for a short, capped cooldown, which is the same trade-off as login lockout.
+
 **PKCE + state for external login.** `state` stops CSRF on the callback (an attacker cannot make you log in as them).
 PKCE (`code_challenge` = SHA-256 of a secret `code_verifier`) means an intercepted authorization code is useless
 without the verifier. PKCE is recommended even for confidential clients by OAuth 2.1.
@@ -647,6 +666,12 @@ trade-off: an event can be lost if the process dies between the commit and the i
 complete (compliance), I would add a transactional outbox: write the event to an SQL outbox table in the same
 transaction, and let a background worker copy it to MongoDB.
 
+**Rate limiting needs the email, but the limiter runs before model binding.** A small middleware peeks at the
+JSON body of the rate-limited endpoints to find `email`, then rewinds the stream so the endpoint still reads it. It
+reads at most 16 KB + 1 byte whether or not the request has a `Content-Length` (a chunked request has none), and
+anything larger is refused with 413. The first version only peeked when `Content-Length` was present and small, so
+a chunked or padded request silently skipped the per-email limit; the tests now reproduce both cases.
+
 **Minimal APIs + services instead of MediatR.** The use cases are straightforward; a plain service per area keeps
 the code easy to read and debug. MediatR/CQRS can be introduced if cross-cutting pipelines grow.
 
@@ -656,8 +681,8 @@ the code easy to read and debug. MediatR/CQRS can be introduced if cross-cutting
 
 | ASVS area | What is in place |
 |---|---|
-| V2 Authentication | Min 10 chars, max 128, character classes, built-in breached/common list, no email in password; PBKDF2-SHA512 210k iterations; lockout with exponential cooldown; generic errors; dummy hash for unknown users; TOTP MFA with replay protection and hashed recovery codes; notification email on password change and on duplicate registration |
-| V3 Session management | Short JWTs; rotating refresh tokens with reuse detection; logout and logout-all revoke server-side state; all sessions end on password change/reset and admin lock |
+| V2 Authentication | Min 10 chars, max 128, character classes, built-in breached/common list, no email in password; PBKDF2-SHA512 210k iterations; lockout with exponential cooldown; generic errors; dummy hash for unknown users; TOTP MFA with replay protection and hashed recovery codes; wrong TOTP codes (login and step-up) count towards the lockout; notification email on password change and on duplicate registration |
+| V3 Session management | Short JWTs; rotating refresh tokens with reuse detection; absolute 30-day session lifetime; logout and logout-all revoke server-side state; all sessions end on password change/reset and admin lock |
 | V4 Access control | Deny by default (default policy requires a user token); permission-based policies; admin cannot lock themselves or drop their own Admin role; machine tokens cannot call user endpoints |
 | V5 Validation | FluentValidation on every body; request size limit; JSON only (OAuth endpoints form only, otherwise 415) |
 | V6 Cryptography | RS256 (2048-bit RSA) with `kid`; only RS256 accepted (no `alg: none`, no HS/RS confusion); CSPRNG for every token; constant-time comparisons; secrets encrypted at rest |
@@ -704,18 +729,18 @@ dotnet test --collect:"XPlat Code Coverage" --settings coverlet.runsettings --re
 dotnet reportgenerator -reports:"TestResults/**/coverage.cobertura.xml" -targetdir:coverage-report -reporttypes:"Html;TextSummary"
 ```
 
-Latest run (.NET SDK 10.0.405, runtime 10.0.16, macOS arm64, SQL Server 2025 + MongoDB running locally):
+Latest run (25 Dec 2026; .NET SDK 10.0.405, runtime 10.0.16, macOS arm64, SQL Server 2025 + MongoDB running locally):
 
 | Suite | Tests | Result |
 |---|---|---|
-| Unit (SQLite in-memory) | 153 | all passed |
-| Integration, fast (TestServer + SQLite in-memory) | 79 | all passed |
+| Unit (SQLite in-memory) | 158 | all passed |
+| Integration, fast (TestServer + SQLite in-memory) | 82 | all passed |
 | Integration, real infrastructure (TestServer + SQL Server 2025 + MongoDB) | 7 | all passed |
-| **Total** | **239** | **0 failed, 0 skipped** |
+| **Total** | **247** | **0 failed, 0 skipped** |
 
 Coverage (coverlet, merged with ReportGenerator, generated EF migrations excluded):
-**93.3% line, 80% branch, 95.7% method.** Per assembly (line): Domain 97.7%, Application 93.3%,
-Api 92.7%, Infrastructure 92.2%.
+**93.5% line, 80.7% branch, 95.8% method.** Per assembly (line): Domain 97.7%, Application 93.5%,
+Api 92.9%, Infrastructure 92.2%.
 
 **Strategy**
 
@@ -723,12 +748,12 @@ Api 92.7%, Infrastructure 92.2%.
   `FakeTimeProvider` to move time (lockout cooldowns, token expiry, key rotation, TOTP steps). They cover: password
   policy, PBKDF2 hashing and re-hash, token hashing, JWT signing/validation (alg, `kid`, expiry, clock skew,
   tampering, `alg:none`, revocation, key rotation and unpublishing), refresh rotation, reuse detection, concurrent
-  refresh, lockout maths, TOTP (drift, replay, recovery codes), account flows, external-login linking rules
+  refresh, the absolute session lifetime, lockout maths, TOTP (drift, replay, recovery codes, step-up lockout), account flows, external-login linking rules
   (including the pre-account-takeover case), client credentials, introspection, validators and seeding.
 - *Integration tests* boot the real API with `WebApplicationFactory` (TestServer) on in-memory SQLite: full
   register → verify → login → refresh → reuse → logout flow, logout-all, change/forgot/reset password, MFA enroll +
   login + recovery codes, RBAC (401/403/200), admin lock/unlock/roles/audit, key rotation + JWKS, lockout, rate
-  limiting (429 + `Retry-After`), discovery + verifying our JWT with only the JWKS (like a downstream service),
+  limiting (429 + `Retry-After`, per-email limit on chunked requests, 413 for oversized bodies), MFA step-up lockout (403), discovery + verifying our JWT with only the JWKS (like a downstream service),
   introspection, client credentials, revocation, external login (challenge redirect contains PKCE + state; the
   provider step is replaced by a fake handler), health, security headers, CORS, correlation id, OpenAPI.
 - *Real-infrastructure tests* (`tests/AuthService.IntegrationTests/RealInfrastructure`, trait
@@ -869,6 +894,19 @@ keys and the Data Protection key ring, so treat backups as secrets).
     attribute checks that the servers are reachable and skips the tests with a clear reason if they are not, so CI
     and laptops without the servers still get a green, fast run. The next step would be Testcontainers in CI.
 
+**Hardening (25 Dec 2026)**
+
+46. **Can a user stay signed in forever by refreshing?** Not any more. The refresh window is sliding (7 days), but
+    every token carries the session start, and no token can expire later than 30 days after it. An EF Core migration
+    added the column and backfilled existing rows from `CreatedAtUtc` so live sessions were not cut off.
+47. **Is MFA brute-forceable anywhere?** The login step always counted towards the lockout. The step-up checks
+    (disable MFA, regenerate recovery codes) did not, so a stolen access token could guess the code. Now every TOTP
+    check shares the account lockout, the endpoints are rate limited, and failures are audited (`mfa.step_up_failed`).
+48. **How can a rate limiter be bypassed?** One way I found in my own code: the per-email limit needs the email from
+    the body, and the middleware skipped requests without a `Content-Length` header (chunked) or with a padded body.
+    Fix: always read up to 16 KB, refuse larger bodies with 413. The tests simulate Kestrel's null
+    `Content-Length`, because the in-memory TestServer always fills it in.
+
 **Auth concepts**
 
 21. **JWT vs server-side sessions?** Sessions keep state on the server (easy revocation, a lookup per request).
@@ -934,6 +972,10 @@ Honest limitations (by design or not yet done):
 - **Audit events can be lost** if the process dies between the SQL commit and the MongoDB insert, or while MongoDB
   is down (they are then only in the error log). A transactional outbox would close this gap.
 - **CI does not start SQL Server/MongoDB**, so the 7 real-infrastructure tests are skipped there.
+- **No Docker `HEALTHCHECK` in the image.** The chiseled runtime image has no shell or curl to run one; the
+  orchestrator (compose, Kubernetes, a load balancer) should probe `/health/live` and `/health/ready` instead.
+- **The step-up lockout can be triggered by someone holding a stolen access token**, locking the real user out
+  for the (short, capped) cooldown. This is the usual lockout trade-off; the alternative is unlimited guessing.
 
 Future improvements:
 
@@ -943,7 +985,35 @@ Future improvements:
   HaveIBeenPwned k-anonymity API instead of a small built-in list.
 - WebAuthn / passkeys as a second factor or passwordless login.
 - Full OIDC provider (authorization endpoint, ID tokens, consent), e.g. by adopting OpenIddict.
-- Absolute session lifetime for refresh-token families and a "devices / sessions" API for users.
+- A "devices / sessions" API so users can see and end their own sessions.
 - Distributed rate limiting (Redis) and per-tenant limits; CAPTCHA after repeated failures.
 - Testcontainers (SQL Server, MongoDB, Redis) in CI so the real-infrastructure tests also run there; load tests (k6).
 - Helm chart / Azure Container Apps deployment, blue-green releases.
+
+---
+
+## 16. How I used AI coding agents (Claude Code) to build this
+
+I built this project with an AI coding agent (Claude Code, in the terminal) as a pair programmer. This is how I
+work with it, written down so I can walk through it honestly:
+
+- **I set the scope and the constraints first.** For example: .NET 10 only, Clean Architecture with dependencies
+  pointing inwards, no secrets in git, every feature must have tests, and the README may only describe what exists
+  and is tested.
+- **The agent writes drafts; I review every diff.** It is fast at scaffolding (projects, DI wiring, endpoints,
+  EF Core configuration, test fixtures) and at the first version of a feature. I read the changes before keeping
+  them and ask for changes when the design, naming or security reasoning is not right.
+- **Tests are the contract, not the agent's word.** Every change runs `dotnet build` (warnings are errors) and
+  `dotnet test`. For bug fixes I make sure the new test fails against the old code and passes against the fix; a
+  test that passes either way proves nothing. In the 25 Dec hardening pass, the first version of the chunked-request
+  rate-limit test passed even against the old code, and checking that is how we found that the in-memory TestServer
+  always sets `Content-Length` (Kestrel does not for chunked requests). The test now simulates Kestrel.
+- **Security reasoning stays with me.** The agent is good at listing candidate issues (token handling, lockout,
+  rate limiting, timing). I decide which ones are real and what the trade-off is, and the README section
+  "Design decisions and trade-offs" records those decisions.
+- **Small, reviewable commits.** Each fix is its own commit with the reason in the message, so `git log` explains
+  why the code looks the way it does.
+- **What I would not delegate:** choosing the security model, accepting a change I don't understand, or claiming
+  a feature works without a test that proves it.
+
+The latest pass is documented in [`docs/IMPROVEMENTS_2026-12-25.md`](docs/IMPROVEMENTS_2026-12-25.md).
