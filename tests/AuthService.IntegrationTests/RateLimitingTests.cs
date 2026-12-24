@@ -52,4 +52,54 @@ public class RateLimitingTests(RateLimitedApiFactory factory) : IClassFixture<Ra
 
         statuses.ShouldBe([HttpStatusCode.Accepted, HttpStatusCode.Accepted, HttpStatusCode.TooManyRequests]);
     }
+
+    [Fact]
+    public async Task Per_email_limit_also_applies_to_chunked_requests_without_content_length()
+    {
+        var email = ApiTestExtensions.UniqueEmail("rl-chunked");
+        var statuses = new List<HttpStatusCode>();
+        for (var i = 0; i < 4; i++)
+        {
+            using var content = new ChunkedJsonContent($$"""{"email":"{{email}}","password":"Wrong-Password-1"}""");
+            statuses.Add((await _client.PostAsync("/api/v1/auth/login", content)).StatusCode);
+        }
+
+        statuses.ShouldBe([HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized, HttpStatusCode.TooManyRequests]);
+    }
+
+    [Fact]
+    public async Task Oversized_bodies_on_rate_limited_endpoints_are_refused_instead_of_skipping_the_email_limit()
+    {
+        var padding = new string(' ', 20 * 1024);
+        var json = $$"""{"email":"{{ApiTestExtensions.UniqueEmail("rl-big")}}","password":"Wrong-Password-1"}{{padding}}""";
+
+        using var withLength = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+        var declared = await _client.PostAsync("/api/v1/auth/login", withLength);
+        declared.StatusCode.ShouldBe(HttpStatusCode.RequestEntityTooLarge);
+        declared.Content.Headers.ContentType!.MediaType.ShouldBe("application/problem+json");
+
+        using var chunked = new ChunkedJsonContent(json);
+        (await _client.PostAsync("/api/v1/auth/login", chunked)).StatusCode.ShouldBe(HttpStatusCode.RequestEntityTooLarge);
+    }
+
+    /// <summary>JSON body whose length is not known up front, so it is sent without a Content-Length header.</summary>
+    private sealed class ChunkedJsonContent : HttpContent
+    {
+        private readonly byte[] _bytes;
+
+        public ChunkedJsonContent(string json)
+        {
+            _bytes = System.Text.Encoding.UTF8.GetBytes(json);
+            Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+            Headers.TryAddWithoutValidation(RateLimitedApiFactory.UnknownLengthHeader, "1");
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) => stream.WriteAsync(_bytes).AsTask();
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
 }

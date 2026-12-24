@@ -1,6 +1,7 @@
 using AuthService.Application.Abstractions;
 using AuthService.Api.Endpoints;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -13,7 +14,7 @@ namespace AuthService.IntegrationTests.Infrastructure;
 
 /// <summary>
 /// Boots the real API in memory (TestServer) with:
-/// - SQLite in-memory (shared-cache) instead of PostgreSQL, in-memory distributed cache instead of Redis;
+/// - SQLite in-memory (shared-cache) instead of SQL Server, in-memory distributed cache instead of Redis;
 /// - a controllable clock, a captured email outbox and a fake external-login handler.
 /// No Docker needed. Each test class gets its own factory, so its own database.
 /// </summary>
@@ -119,5 +120,35 @@ public sealed class RateLimitedApiFactory : AuthApiFactory
             settings["RateLimiting:ForgotPassword:PerEmailPermitLimit"] = "2";
             return settings;
         }
+    }
+
+    /// <summary>Header that makes the test server drop Content-Length, like Kestrel does for a chunked upload.</summary>
+    public const string UnknownLengthHeader = "X-Test-Unknown-Length";
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+
+        // TestServer always knows the body length, so it fills in Content-Length even for chunked HttpContent.
+        // Kestrel does not: a "Transfer-Encoding: chunked" request has ContentLength == null. This filter recreates
+        // that, so the test really covers requests without a Content-Length.
+        builder.ConfigureServices(services => services.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter, UnknownContentLengthStartupFilter>());
+    }
+
+    private sealed class UnknownContentLengthStartupFilter : Microsoft.AspNetCore.Hosting.IStartupFilter
+    {
+        public Action<Microsoft.AspNetCore.Builder.IApplicationBuilder> Configure(Action<Microsoft.AspNetCore.Builder.IApplicationBuilder> next) => app =>
+        {
+            app.Use(async (context, nextMiddleware) =>
+            {
+                if (context.Request.Headers.ContainsKey(UnknownLengthHeader))
+                {
+                    context.Request.ContentLength = null;
+                }
+
+                await nextMiddleware(context);
+            });
+            next(app);
+        };
     }
 }

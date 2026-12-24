@@ -104,21 +104,39 @@ public static class RateLimitingSetup
 /// <summary>
 /// The rate limiter runs before model binding, so it cannot see the JSON body. For rate-limited endpoints this
 /// middleware peeks at the "email" field (the body is buffered and rewound, so the endpoint still reads it).
+/// The body is read the same way whether or not it has a Content-Length header (chunked uploads have none), and
+/// bodies larger than <see cref="MaxPeekBytes"/> are refused with 413. Otherwise a client could skip the
+/// per-email limit just by sending chunked or padded requests.
 /// </summary>
 public sealed class RateLimitEmailExtractionMiddleware(RequestDelegate next)
 {
-    private const int MaxPeekBytes = 16 * 1024;
+    /// <summary>The auth request bodies (email, password, token) are tiny; 16 KB is far more than any of them needs.</summary>
+    public const int MaxPeekBytes = 16 * 1024;
 
     public async Task InvokeAsync(HttpContext context)
     {
         if (context.GetEndpoint()?.Metadata.GetMetadata<AuthRateLimitMetadata>() is not null
             && context.Request.HasJsonContentType()
-            && context.Request.ContentLength is > 0 and <= MaxPeekBytes)
+            && context.Request.ContentLength is not 0)
         {
+            if (context.Request.ContentLength > MaxPeekBytes)
+            {
+                await RejectTooLargeAsync(context);
+                return;
+            }
+
             context.Request.EnableBuffering();
+            var body = await ReadUpToAsync(context.Request.Body, MaxPeekBytes + 1, context.RequestAborted);
+            context.Request.Body.Position = 0;
+            if (body.Length > MaxPeekBytes)
+            {
+                await RejectTooLargeAsync(context);
+                return;
+            }
+
             try
             {
-                using var doc = await JsonDocument.ParseAsync(context.Request.Body, cancellationToken: context.RequestAborted);
+                using var doc = JsonDocument.Parse(body);
                 if (doc.RootElement.ValueKind == JsonValueKind.Object)
                 {
                     foreach (var property in doc.RootElement.EnumerateObject())
@@ -139,12 +157,34 @@ public sealed class RateLimitEmailExtractionMiddleware(RequestDelegate next)
             {
                 // Invalid JSON: the endpoint will reject it with 400.
             }
-            finally
-            {
-                context.Request.Body.Position = 0;
-            }
         }
 
         await next(context);
+    }
+
+    /// <summary>Reads at most <paramref name="limit"/> bytes, so a huge body is never fully loaded into memory.</summary>
+    private static async Task<ReadOnlyMemory<byte>> ReadUpToAsync(Stream body, int limit, CancellationToken ct)
+    {
+        var buffer = new byte[limit];
+        var total = 0;
+        int read;
+        while (total < limit && (read = await body.ReadAsync(buffer.AsMemory(total, limit - total), ct)) > 0)
+        {
+            total += read;
+        }
+
+        return buffer.AsMemory(0, total);
+    }
+
+    private static Task RejectTooLargeAsync(HttpContext context)
+    {
+        context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+        var problem = new ProblemDetails
+        {
+            Status = StatusCodes.Status413PayloadTooLarge,
+            Title = "Payload Too Large",
+            Detail = $"The request body must not be larger than {MaxPeekBytes} bytes.",
+        };
+        return context.Response.WriteAsJsonAsync(problem, (JsonSerializerOptions?)null, "application/problem+json", context.RequestAborted);
     }
 }
