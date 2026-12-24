@@ -36,6 +36,37 @@ public class TokenEntityTests
     }
 
     [Fact]
+    public void New_refresh_token_starts_a_session_now()
+    {
+        var token = RefreshToken.Create(Guid.NewGuid(), "hash", Guid.NewGuid(), "pwd", Now, TimeSpan.FromDays(7), null, null);
+
+        token.SessionStartedAtUtc.ShouldBe(Now);
+        token.ExpiresAtUtc.ShouldBe(Now.AddDays(7));
+    }
+
+    [Fact]
+    public void Rotated_refresh_token_keeps_the_session_start_and_never_outlives_the_absolute_cap()
+    {
+        var sessionStart = Now.AddDays(-27);
+
+        var token = RefreshToken.Create(Guid.NewGuid(), "hash", Guid.NewGuid(), "pwd", Now, TimeSpan.FromDays(7), null, null,
+            sessionStartedAtUtc: sessionStart, absoluteSessionLifetime: TimeSpan.FromDays(30));
+
+        token.SessionStartedAtUtc.ShouldBe(sessionStart);
+        // 7 days from now would be day 34 of the session; the 30-day cap wins.
+        token.ExpiresAtUtc.ShouldBe(sessionStart.AddDays(30));
+    }
+
+    [Fact]
+    public void Absolute_cap_does_not_shorten_tokens_early_in_the_session()
+    {
+        var token = RefreshToken.Create(Guid.NewGuid(), "hash", Guid.NewGuid(), "pwd", Now, TimeSpan.FromDays(7), null, null,
+            sessionStartedAtUtc: Now.AddDays(-1), absoluteSessionLifetime: TimeSpan.FromDays(30));
+
+        token.ExpiresAtUtc.ShouldBe(Now.AddDays(7));
+    }
+
+    [Fact]
     public void Refresh_token_truncates_long_metadata()
     {
         var token = RefreshToken.Create(Guid.NewGuid(), "hash", Guid.NewGuid(), "pwd", Now, TimeSpan.FromDays(7), new string('1', 100), new string('u', 500));

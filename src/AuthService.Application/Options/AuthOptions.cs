@@ -19,6 +19,13 @@ public sealed class JwtOptions
     [Range(1, 90)]
     public int RefreshTokenLifetimeDays { get; set; } = 7;
 
+    /// <summary>
+    /// Absolute session lifetime: however often a session is refreshed, the user must sign in again after this many
+    /// days (OWASP ASVS 3.3). Each refresh token is still limited by <see cref="RefreshTokenLifetimeDays"/> too.
+    /// </summary>
+    [Range(1, 365)]
+    public int SessionAbsoluteLifetimeDays { get; set; } = 30;
+
     /// <summary>Automatically rotate the signing key when it is older than this. 0 disables automatic rotation.</summary>
     [Range(0, 3650)]
     public int KeyRotationDays { get; set; } = 90;
@@ -36,6 +43,7 @@ public sealed class JwtOptions
 
     public TimeSpan AccessTokenLifetime => TimeSpan.FromMinutes(AccessTokenLifetimeMinutes);
     public TimeSpan RefreshTokenLifetime => TimeSpan.FromDays(RefreshTokenLifetimeDays);
+    public TimeSpan SessionAbsoluteLifetime => TimeSpan.FromDays(SessionAbsoluteLifetimeDays);
 }
 
 /// <summary>Password rules. Section: "PasswordPolicy".</summary>

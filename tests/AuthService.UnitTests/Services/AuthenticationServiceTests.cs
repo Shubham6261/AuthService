@@ -155,6 +155,32 @@ public class AuthenticationServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Session_ends_at_the_absolute_lifetime_even_when_refreshed_regularly()
+    {
+        await _host.CreateUserAsync("absolute@test.com", Passwords.Strong);
+        var current = (await LoginAsync("absolute@test.com")).RefreshToken!;
+
+        // Refresh every 6 days (inside the 7-day sliding window) for 4 rounds = day 24.
+        for (var i = 0; i < 4; i++)
+        {
+            _host.Time.Advance(TimeSpan.FromDays(6));
+            var rotated = await Auth(a => a.RefreshAsync(current, default));
+            rotated.IsSuccess.ShouldBeTrue($"refresh {i + 1} should work");
+            current = rotated.Value.RefreshToken!;
+        }
+
+        // The token issued on day 24 is capped at day 30 (not day 31).
+        var tokens = await _host.InScopeAsync(sp => sp.GetRequiredService<AuthDbContext>().RefreshTokens.AsNoTracking().ToListAsync());
+        tokens.Select(t => t.SessionStartedAtUtc).Distinct().Count().ShouldBe(1);
+        var latest = tokens.Single(t => t.TokenHash == SecureToken.Hash(current));
+        (latest.ExpiresAtUtc - latest.SessionStartedAtUtc).ShouldBe(TimeSpan.FromDays(30));
+
+        // Day 30: still inside the 7-day window of the last token, but the session is over.
+        _host.Time.Advance(TimeSpan.FromDays(6));
+        (await Auth(a => a.RefreshAsync(current, default))).Error.ShouldBe(Errors.InvalidGrant);
+    }
+
+    [Fact]
     public async Task Concurrent_refresh_of_the_same_token_lets_only_one_win()
     {
         await _host.CreateUserAsync("race@test.com", Passwords.Strong);

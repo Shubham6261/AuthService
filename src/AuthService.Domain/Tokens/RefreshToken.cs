@@ -21,6 +21,13 @@ public sealed class RefreshToken
     public Guid FamilyId { get; private set; }
     public string AuthMethod { get; private set; }
     public DateTime CreatedAtUtc { get; private set; }
+
+    /// <summary>
+    /// When the session (token family) started, i.e. the original sign-in. It is copied to every rotated token, so
+    /// the session can be capped at an absolute lifetime no matter how often it is refreshed.
+    /// </summary>
+    public DateTime SessionStartedAtUtc { get; private set; }
+
     public DateTime ExpiresAtUtc { get; private set; }
     public DateTime? ConsumedAtUtc { get; private set; }
     public Guid? ReplacedByTokenId { get; private set; }
@@ -32,6 +39,11 @@ public sealed class RefreshToken
     /// <summary>Optimistic concurrency token: two parallel refreshes of the same token cannot both win.</summary>
     public Guid ConcurrencyStamp { get; private set; }
 
+    /// <param name="sessionStartedAtUtc">Start of the session this token continues; null for a new sign-in (= now).</param>
+    /// <param name="absoluteSessionLifetime">
+    /// Optional hard cap for the whole session. The token never outlives <c>sessionStarted + absoluteSessionLifetime</c>,
+    /// so a stolen-but-refreshed session cannot be kept alive forever by rotating it every few days.
+    /// </param>
     public static RefreshToken Create(
         Guid userId,
         string tokenHash,
@@ -40,9 +52,18 @@ public sealed class RefreshToken
         DateTime nowUtc,
         TimeSpan lifetime,
         string? ip,
-        string? userAgent)
+        string? userAgent,
+        DateTime? sessionStartedAtUtc = null,
+        TimeSpan? absoluteSessionLifetime = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tokenHash);
+        var sessionStarted = sessionStartedAtUtc ?? nowUtc;
+        var expires = nowUtc + lifetime;
+        if (absoluteSessionLifetime is { } cap && sessionStarted + cap < expires)
+        {
+            expires = sessionStarted + cap;
+        }
+
         return new RefreshToken
         {
             Id = Guid.CreateVersion7(),
@@ -51,7 +72,8 @@ public sealed class RefreshToken
             FamilyId = familyId,
             AuthMethod = authMethod,
             CreatedAtUtc = nowUtc,
-            ExpiresAtUtc = nowUtc + lifetime,
+            SessionStartedAtUtc = sessionStarted,
+            ExpiresAtUtc = expires,
             CreatedByIp = Truncate(ip, 64),
             UserAgent = Truncate(userAgent, 256),
             ConcurrencyStamp = Guid.NewGuid(),

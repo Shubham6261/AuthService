@@ -22,10 +22,11 @@ public sealed class SessionIssuer(
 {
     private readonly JwtOptions _jwt = jwtOptions.Value;
 
+    /// <param name="previous">The refresh token being rotated, or null for a new sign-in (new session).</param>
     public async Task<(TokenResponse Response, RefreshToken RefreshToken)> IssueAsync(
-        User user, string authMethod, Guid? familyId, CancellationToken ct)
+        User user, string authMethod, RefreshToken? previous, CancellationToken ct)
     {
-        var sessionId = familyId ?? Guid.CreateVersion7();
+        var sessionId = previous?.FamilyId ?? Guid.CreateVersion7();
         var rawRefresh = SecureToken.Generate();
         var refresh = RefreshToken.Create(
             user.Id,
@@ -35,7 +36,9 @@ public sealed class SessionIssuer(
             time.GetUtcNow().UtcDateTime,
             _jwt.RefreshTokenLifetime,
             request.IpAddress,
-            request.UserAgent);
+            request.UserAgent,
+            previous?.SessionStartedAtUtc,
+            _jwt.SessionAbsoluteLifetime);
         refreshTokens.Add(refresh);
 
         var access = await accessTokens.IssueForUserAsync(user, authMethod, sessionId, ct);

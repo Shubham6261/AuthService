@@ -156,7 +156,7 @@ public sealed class AuthenticationService(
             return Errors.InvalidGrant;
         }
 
-        var (response, next) = await sessions.IssueAsync(user, token.AuthMethod, token.FamilyId, ct);
+        var (response, next) = await sessions.IssueAsync(user, token.AuthMethod, token, ct);
         token.MarkConsumed(next.Id, Now);
 
         try
