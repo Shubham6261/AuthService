@@ -21,6 +21,9 @@ public static class Errors
     public static readonly Error InvalidMfaCode =
         new("mfa.invalid_code", "The verification code is invalid.", ErrorType.Unauthorized);
 
+    public static readonly Error MfaTemporarilyLocked =
+        new("mfa.locked", "Too many wrong verification codes. The account is temporarily locked; try again later.", ErrorType.Forbidden);
+
     public static readonly Error MfaAlreadyEnabled =
         new("mfa.already_enabled", "MFA is already enabled for this account.", ErrorType.Conflict);
 

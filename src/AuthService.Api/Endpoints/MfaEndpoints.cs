@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using AuthService.Api.Http;
+using AuthService.Api.Security;
 using AuthService.Application.Dtos;
 using AuthService.Application.Services;
 
@@ -25,12 +26,14 @@ public static class MfaEndpoints
         group.MapPost("/disable", async (MfaCodeRequest request, ClaimsPrincipal user, MfaService mfa, CancellationToken ct) =>
                 (await mfa.DisableAsync(user.GetUserId(), request.Code, ct)).ToHttp())
             .Validate<MfaCodeRequest>()
-            .WithSummary("Turn MFA off. Requires a current TOTP code.")
+            .WithMetadata(new AuthRateLimitMetadata(AuthRateLimitRules.Login))
+            .WithSummary("Turn MFA off. Requires a current TOTP code; wrong codes count towards the account lockout.")
             .Produces(StatusCodes.Status204NoContent);
 
         group.MapPost("/recovery-codes", async (MfaCodeRequest request, ClaimsPrincipal user, MfaService mfa, CancellationToken ct) =>
                 (await mfa.RegenerateRecoveryCodesAsync(user.GetUserId(), request.Code, ct)).ToHttp())
             .Validate<MfaCodeRequest>()
+            .WithMetadata(new AuthRateLimitMetadata(AuthRateLimitRules.Login))
             .WithSummary("Replace all recovery codes. Requires a current TOTP code.")
             .Produces<RecoveryCodesResponse>();
 

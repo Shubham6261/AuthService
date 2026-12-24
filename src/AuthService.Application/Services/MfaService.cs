@@ -19,9 +19,14 @@ public sealed class MfaService(
     ISecretProtector protector,
     AuditTrail audit,
     TimeProvider time,
-    IOptions<AccountOptions> accountOptions)
+    IOptions<AccountOptions> accountOptions,
+    IOptions<LockoutOptions> lockoutOptions)
 {
     private readonly AccountOptions _account = accountOptions.Value;
+    private readonly LockoutPolicy _lockout = new(
+        lockoutOptions.Value.MaxFailedAttempts,
+        TimeSpan.FromSeconds(lockoutOptions.Value.BaseLockoutSeconds),
+        TimeSpan.FromMinutes(lockoutOptions.Value.MaxLockoutMinutes));
 
     private DateTime Now => time.GetUtcNow().UtcDateTime;
 
@@ -118,8 +123,30 @@ public sealed class MfaService(
             return (null, Errors.MfaNotEnabled);
         }
 
+        // Step-up codes (disable MFA, new recovery codes) are brute-force protected like the login code: wrong codes
+        // count towards the account lockout, and a locked account cannot use them. Without this, someone holding a
+        // stolen access token could try all 1,000,000 codes and switch MFA off.
+        if (user.IsLockedOut(Now))
+        {
+            return (null, Errors.MfaTemporarilyLocked);
+        }
+
         var ok = totp.VerifyCode(protector.Unprotect(user.MfaSecretProtected), code, out var step) && user.TryUseTotpTimeStep(step, Now);
-        return ok ? (user, null) : (null, Errors.InvalidMfaCode);
+        if (ok)
+        {
+            return (user, null);
+        }
+
+        var lockedNow = user.RegisterFailedLogin(Now, _lockout);
+        audit.Record(AuditEvents.MfaStepUpFailed, user.Id, details: "bad_mfa_code");
+        if (lockedNow)
+        {
+            audit.Record(AuditEvents.AccountLocked, user.Id, details: $"until={user.LockoutEndUtc:O}");
+            AuthTelemetry.Lockouts.Add(1);
+        }
+
+        await unitOfWork.SaveChangesAsync(ct);
+        return (null, lockedNow ? Errors.MfaTemporarilyLocked : Errors.InvalidMfaCode);
     }
 
     private async Task<IReadOnlyList<string>> ReplaceRecoveryCodesAsync(User user, CancellationToken ct)

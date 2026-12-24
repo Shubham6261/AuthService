@@ -53,6 +53,7 @@ public static class AuditEvents
     public const string LoginFailed = "login.failed";
     public const string AccountLocked = "account.locked";
     public const string MfaChallengeFailed = "mfa.challenge_failed";
+    public const string MfaStepUpFailed = "mfa.step_up_failed";
     public const string MfaEnabled = "mfa.enabled";
     public const string MfaDisabled = "mfa.disabled";
     public const string RecoveryCodeUsed = "mfa.recovery_code_used";

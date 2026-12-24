@@ -2,7 +2,10 @@ using AuthService.Application.Abstractions;
 using AuthService.Application.Common;
 using AuthService.Application.Dtos;
 using AuthService.Application.Services;
+using AuthService.Domain.Auditing;
+using AuthService.Infrastructure.Persistence;
 using AuthService.UnitTests.Support;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OtpNet;
 
@@ -146,5 +149,29 @@ public class MfaServiceTests : IAsyncLifetime
 
         var login = await Auth(a => a.LoginAsync(new LoginRequest("disable@test.com", Passwords.Strong), default));
         login.Value.Tokens.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task Wrong_step_up_codes_lock_the_account_so_mfa_cannot_be_brute_forced_off()
+    {
+        var (userId, secret, _) = await EnrolledUserAsync("stepup@test.com");
+
+        // Lockout:MaxFailedAttempts is 3 in the test host.
+        (await Mfa(m => m.DisableAsync(userId, "000000", default))).Error.ShouldBe(Errors.InvalidMfaCode);
+        (await Mfa(m => m.RegenerateRecoveryCodesAsync(userId, "000000", default))).Error.ShouldBe(Errors.InvalidMfaCode);
+        (await Mfa(m => m.DisableAsync(userId, "000000", default))).Error.ShouldBe(Errors.MfaTemporarilyLocked);
+
+        // While locked, even the correct code is refused, and the password login is blocked too.
+        (await Mfa(m => m.DisableAsync(userId, Code(secret), default))).Error.ShouldBe(Errors.MfaTemporarilyLocked);
+        (await Auth(a => a.LoginAsync(new LoginRequest("stepup@test.com", Passwords.Strong), default))).Error.ShouldBe(Errors.InvalidCredentials);
+
+        var events = await _host.InScopeAsync(sp => sp.GetRequiredService<AuthDbContext>().AuditLogs.AsNoTracking()
+            .Where(a => a.UserId == userId).Select(a => a.EventType).ToListAsync());
+        events.Count(e => e == AuditEvents.MfaStepUpFailed).ShouldBe(3);
+        events.ShouldContain(AuditEvents.AccountLocked);
+
+        // After the cooldown the right code works again and MFA stays on until then.
+        _host.Time.Advance(TimeSpan.FromSeconds(61));
+        (await Mfa(m => m.DisableAsync(userId, Code(secret), default))).IsSuccess.ShouldBeTrue();
     }
 }
