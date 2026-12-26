@@ -4,7 +4,7 @@ FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 
 # Restore first (cached layer as long as project files do not change).
-COPY global.json Directory.Build.props Directory.Packages.props ./
+COPY global.json Directory.Build.props Directory.Packages.props .editorconfig ./
 COPY src/AuthService.Domain/AuthService.Domain.csproj src/AuthService.Domain/
 COPY src/AuthService.Application/AuthService.Application.csproj src/AuthService.Application/
 COPY src/AuthService.Infrastructure/AuthService.Infrastructure.csproj src/AuthService.Infrastructure/
