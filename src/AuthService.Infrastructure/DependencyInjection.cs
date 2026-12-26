@@ -76,6 +76,7 @@ public static class DependencyInjection
             services.AddSingleton(sp => sp.GetRequiredService<MongoDB.Driver.IMongoClient>().GetDatabase(mongo.Database));
             services.AddSingleton(sp => sp.GetRequiredService<MongoDB.Driver.IMongoDatabase>().GetCollection<Auditing.AuditEventDocument>(mongo.AuditCollection));
             services.AddScoped<IAuditLogRepository, Auditing.MongoAuditLogRepository>();
+            services.AddScoped<Outbox.IOutboxHandler, Outbox.MongoAuditOutboxHandler>();
         }
         else
         {
@@ -113,6 +114,19 @@ public static class DependencyInjection
         services.AddSingleton<JwtTokenService>();
         services.AddSingleton<IAccessTokenIssuer>(sp => sp.GetRequiredService<JwtTokenService>());
         services.AddSingleton<IAccessTokenValidator>(sp => sp.GetRequiredService<JwtTokenService>());
+
+        // Transactional outbox: emails (and MongoDB audit events) are saved with the business change and delivered by
+        // a background worker with retries, instead of inline in the request.
+        services.AddOptions<Outbox.OutboxOptions>().Bind(configuration.GetSection(Outbox.OutboxOptions.SectionName)).ValidateDataAnnotations().ValidateOnStart();
+        services.AddScoped<Outbox.OutboxWriter>();
+        services.AddScoped<IOutbox>(sp => sp.GetRequiredService<Outbox.OutboxWriter>());
+        services.AddScoped<Outbox.IOutboxHandler, Outbox.EmailOutboxHandler>();
+        services.AddSingleton<Outbox.OutboxSignal>();
+        services.AddSingleton<Outbox.OutboxProcessor>();
+        if (configuration.GetValue($"{Outbox.OutboxOptions.SectionName}:EnableWorker", true))
+        {
+            services.AddHostedService<Outbox.OutboxWorker>();
+        }
 
         services.AddSingleton<ConsoleEmailSender>();
         services.AddSingleton<SmtpEmailSender>();

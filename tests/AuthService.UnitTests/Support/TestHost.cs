@@ -3,6 +3,7 @@ using AuthService.Application.Abstractions;
 using AuthService.Application.Security;
 using AuthService.Domain.Users;
 using AuthService.Infrastructure;
+using AuthService.Infrastructure.Outbox;
 using AuthService.Infrastructure.Persistence;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
@@ -32,7 +33,7 @@ public sealed class TestHost : IAsyncDisposable
     public FakeTimeProvider Time { get; }
     public CapturingEmailSender Email { get; }
 
-    public static async Task<TestHost> CreateAsync(Dictionary<string, string?>? overrides = null)
+    public static async Task<TestHost> CreateAsync(Dictionary<string, string?>? overrides = null, Action<IServiceCollection>? configureServices = null)
     {
         var dbName = $"file:unit-{Guid.NewGuid():N}?mode=memory&cache=shared";
         var connectionString = $"Data Source={dbName}";
@@ -52,6 +53,7 @@ public sealed class TestHost : IAsyncDisposable
             ["Lockout:MaxFailedAttempts"] = "3",
             ["Lockout:BaseLockoutSeconds"] = "60",
             ["Lockout:MaxLockoutMinutes"] = "10",
+            ["Outbox:InProcessRetryDelayMilliseconds"] = "1",
         };
         foreach (var (key, value) in overrides ?? [])
         {
@@ -70,6 +72,7 @@ public sealed class TestHost : IAsyncDisposable
         services.RemoveAll<IEmailSender>();
         services.AddSingleton<IEmailSender>(email);
         services.AddSingleton<IRequestContext>(new StaticRequestContext());
+        configureServices?.Invoke(services);
 
         var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
         await provider.InitializeDatabaseAsync();
@@ -102,11 +105,24 @@ public sealed class TestHost : IAsyncDisposable
         return user;
     }
 
+    /// <summary>
+    /// Runs the action in its own DI scope (like one request), then delivers whatever it put in the outbox, the way
+    /// the background worker would right after the commit. Keeps email assertions deterministic.
+    /// </summary>
     public async Task<T> InScopeAsync<T>(Func<IServiceProvider, Task<T>> action)
     {
-        using var scope = Services.CreateScope();
-        return await action(scope.ServiceProvider);
+        T result;
+        using (var scope = Services.CreateScope())
+        {
+            result = await action(scope.ServiceProvider);
+        }
+
+        await DeliverOutboxAsync();
+        return result;
     }
+
+    /// <summary>Delivers every due outbox message (what <c>OutboxWorker</c> does in the running service).</summary>
+    public Task<int> DeliverOutboxAsync() => Services.GetRequiredService<OutboxProcessor>().ProcessUntilEmptyAsync(CancellationToken.None);
 
     public async ValueTask DisposeAsync()
     {

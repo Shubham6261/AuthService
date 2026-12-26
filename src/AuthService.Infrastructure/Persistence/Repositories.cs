@@ -161,7 +161,7 @@ internal sealed class AuditLogRepository(AuthDbContext db) : IAuditLogRepository
     }
 }
 
-internal sealed class UnitOfWork(AuthDbContext db, IAuditLogRepository? auditLog = null) : IUnitOfWork
+internal sealed class UnitOfWork(AuthDbContext db, Outbox.OutboxWriter? outbox = null, Outbox.OutboxSignal? signal = null) : IUnitOfWork
 {
     public async Task SaveChangesAsync(CancellationToken ct)
     {
@@ -178,10 +178,10 @@ internal sealed class UnitOfWork(AuthDbContext db, IAuditLogRepository? auditLog
             throw new UniqueConstraintException("A unique constraint was violated.", ex);
         }
 
-        // Audit events kept outside the relational database (MongoDB) are written only after the commit succeeded.
-        if (auditLog is Auditing.IBufferedAuditLog buffered)
+        // Emails and MongoDB audit events were saved in the same transaction (outbox); wake the worker to deliver them now.
+        if (outbox?.TakePending() == true)
         {
-            await buffered.FlushAsync(ct);
+            signal?.Notify();
         }
     }
 

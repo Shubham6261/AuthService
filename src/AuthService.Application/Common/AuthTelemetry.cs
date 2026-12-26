@@ -10,7 +10,7 @@ public static class AuthTelemetry
 
     public static readonly ActivitySource ActivitySource = new(Name);
 
-    private static readonly Meter Meter = new(Name);
+    public static readonly Meter Meter = new(Name);
 
     public static readonly Counter<long> LoginsSucceeded = Meter.CreateCounter<long>("auth.logins.succeeded", description: "Successful sign-ins");
     public static readonly Counter<long> LoginsFailed = Meter.CreateCounter<long>("auth.logins.failed", description: "Failed sign-ins");

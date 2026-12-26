@@ -10,7 +10,7 @@ using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 namespace AuthService.Infrastructure.Persistence;
 
 /// <summary>
-/// EF Core context. Works with PostgreSQL (production) and SQLite (tests / local runs without Docker).
+/// EF Core context. Works with SQL Server (production) and SQLite (tests / local runs without Docker).
 /// It also stores the ASP.NET Core Data Protection key ring so every instance can decrypt the same secrets.
 /// </summary>
 public sealed class AuthDbContext(DbContextOptions<AuthDbContext> options) : DbContext(options), IDataProtectionKeyContext
@@ -25,6 +25,7 @@ public sealed class AuthDbContext(DbContextOptions<AuthDbContext> options) : DbC
     public DbSet<ServiceClient> ServiceClients => Set<ServiceClient>();
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
     public DbSet<SigningKey> SigningKeys => Set<SigningKey>();
+    public DbSet<AuthService.Domain.Outbox.OutboxMessage> OutboxMessages => Set<AuthService.Domain.Outbox.OutboxMessage>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)

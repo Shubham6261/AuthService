@@ -1,53 +1,23 @@
 using AuthService.Application.Abstractions;
 using AuthService.Domain.Auditing;
-using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
+using AuthService.Infrastructure.Outbox;
 using MongoDB.Driver;
 
 namespace AuthService.Infrastructure.Auditing;
 
-/// <summary>An audit store that collects events during the request and writes them after the SQL commit.</summary>
-public interface IBufferedAuditLog
-{
-    Task FlushAsync(CancellationToken ct);
-}
-
 /// <summary>
 /// Audit log in MongoDB (append-only, high volume, flexible "details", automatic expiry with a TTL index).
-/// Events are buffered for the current request (scoped) and inserted in one batch after the relational unit of work
-/// commits, so an event is never recorded for a change that was rolled back. If MongoDB is down, the request still
-/// succeeds and the event is written to the error log instead (availability of sign-in beats audit completeness;
-/// the structured log is the backup trail).
+/// Writes go through the transactional outbox: the event is saved in the SQL transaction of the change it
+/// describes, and the outbox worker copies it to MongoDB afterwards (retrying while MongoDB is down). So an event is
+/// never recorded for a change that was rolled back, and never lost for a change that was committed.
+/// Reads (the admin endpoint) come straight from MongoDB, so a brand-new event shows up there after the worker ran
+/// (normally milliseconds later): eventual consistency, a deliberate trade-off.
 /// </summary>
 public sealed class MongoAuditLogRepository(
     IMongoCollection<AuditEventDocument> collection,
-    ILogger<MongoAuditLogRepository> logger) : IAuditLogRepository, IBufferedAuditLog
+    OutboxWriter outbox) : IAuditLogRepository
 {
-    private readonly List<AuditEventDocument> _pending = [];
-
-    public void Add(AuditLog entry) => _pending.Add(AuditEventDocument.From(entry));
-
-    public async Task FlushAsync(CancellationToken ct)
-    {
-        if (_pending.Count == 0)
-        {
-            return;
-        }
-
-        var batch = _pending.ToList();
-        _pending.Clear();
-        try
-        {
-            await collection.InsertManyAsync(batch, new InsertManyOptions { IsOrdered = false }, ct);
-        }
-        catch (Exception ex) when (ex is MongoException or TimeoutException)
-        {
-            foreach (var e in batch)
-            {
-                logger.LogError(ex, "AUDIT WRITE FAILED {EventType} user={UserId} subject={Subject} details={Details} at={OccurredAt:O}", e.EventType, e.UserId, e.Subject, e.Details, e.OccurredAtUtc);
-            }
-        }
-    }
+    public void Add(AuditLog entry) => outbox.EnqueueAuditEvent(AuditEventDocument.From(entry));
 
     public async Task<(IReadOnlyList<AuditLog> Items, int Total)> ListAsync(int page, int pageSize, Guid? userId, string? eventType, CancellationToken ct)
     {

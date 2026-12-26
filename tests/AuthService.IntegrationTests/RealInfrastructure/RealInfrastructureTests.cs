@@ -155,4 +155,21 @@ public sealed class RealInfrastructureTests(RealInfrastructureApiFactory factory
         using var scope = factory.Services.CreateScope();
         (await scope.ServiceProvider.GetRequiredService<AuthDbContext>().Users.CountAsync(u => u.NormalizedEmail == normalized)).ShouldBe(1);
     }
+
+    [RealInfrastructureFact]
+    public async Task Delivering_the_same_audit_event_twice_stores_it_once_in_MongoDB()
+    {
+        var log = new AuditLog(AuditEvents.LoginSucceeded, Guid.NewGuid(), null, "127.0.0.1", "it", "idempotency", DateTime.UtcNow);
+        var message = AuthService.Domain.Outbox.OutboxMessage.Create(
+            AuthService.Infrastructure.Outbox.OutboxMessageTypes.MongoAudit,
+            JsonSerializer.Serialize(AuditEventDocument.From(log)),
+            DateTime.UtcNow);
+        var collection = factory.Services.GetRequiredService<IMongoCollection<AuditEventDocument>>();
+        var handler = new AuthService.Infrastructure.Outbox.MongoAuditOutboxHandler(collection);
+
+        await handler.HandleAsync(message, default);
+        await handler.HandleAsync(message, default); // e.g. the worker crashed before marking it processed
+
+        (await collection.CountDocumentsAsync(d => d.Id == log.Id)).ShouldBe(1);
+    }
 }

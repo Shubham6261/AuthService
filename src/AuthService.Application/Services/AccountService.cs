@@ -6,7 +6,6 @@ using AuthService.Application.Security;
 using AuthService.Domain.Auditing;
 using AuthService.Domain.Tokens;
 using AuthService.Domain.Users;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace AuthService.Application.Services;
@@ -19,12 +18,11 @@ public sealed class AccountService(
     IUnitOfWork unitOfWork,
     IPasswordHasher hasher,
     IPasswordPolicy passwordPolicy,
-    IEmailSender email,
+    IOutbox outbox,
     AuthenticationService authentication,
     AuditTrail audit,
     TimeProvider time,
-    IOptions<AccountOptions> accountOptions,
-    ILogger<AccountService> logger)
+    IOptions<AccountOptions> accountOptions)
 {
     /// <summary>Same response whether or not the email was new, so registration cannot be used to probe for accounts.</summary>
     public const string RegisterAcceptedMessage =
@@ -42,11 +40,14 @@ public sealed class AccountService(
         var existing = await users.FindByEmailAsync(request.Email, ct);
         if (existing is not null)
         {
-            // Tell the real owner instead of telling the caller.
-            await SendSafelyAsync(new EmailMessage(
+            // Tell the real owner instead of telling the caller. Burn the same hashing time as a real registration,
+            // so the response time does not reveal that the email is taken.
+            hasher.SimulateVerification(request.Password);
+            outbox.EnqueueEmail(new EmailMessage(
                 existing.Email,
                 "Someone tried to register with your email",
-                "Someone tried to create an account with this email address. If it was you, sign in or use 'forgot password'. Otherwise you can ignore this message."), ct);
+                "Someone tried to create an account with this email address. If it was you, sign in or use 'forgot password'. Otherwise you can ignore this message."));
+            await unitOfWork.SaveChangesAsync(ct);
             return new MessageResponse(RegisterAcceptedMessage);
         }
 
@@ -61,6 +62,7 @@ public sealed class AccountService(
         users.Add(user);
         var rawToken = CreateOneTimeToken(user, OneTimeTokenPurpose.EmailVerification, TimeSpan.FromHours(_account.EmailVerificationTokenLifetimeHours));
         audit.Record(AuditEvents.UserRegistered, user.Id);
+        outbox.EnqueueEmail(VerificationEmail(user.Email, rawToken));
 
         try
         {
@@ -73,7 +75,6 @@ public sealed class AccountService(
         }
 
         AuthTelemetry.Registrations.Add(1);
-        await SendSafelyAsync(VerificationEmail(user.Email, rawToken), ct);
         return new MessageResponse(RegisterAcceptedMessage);
     }
 
@@ -105,8 +106,8 @@ public sealed class AccountService(
         {
             await InvalidateOutstandingAsync(user.Id, OneTimeTokenPurpose.EmailVerification, ct);
             var rawToken = CreateOneTimeToken(user, OneTimeTokenPurpose.EmailVerification, TimeSpan.FromHours(_account.EmailVerificationTokenLifetimeHours));
+            outbox.EnqueueEmail(VerificationEmail(user.Email, rawToken));
             await unitOfWork.SaveChangesAsync(ct);
-            await SendSafelyAsync(VerificationEmail(user.Email, rawToken), ct);
         }
 
         return new MessageResponse(GenericEmailSentMessage);
@@ -121,13 +122,12 @@ public sealed class AccountService(
             await InvalidateOutstandingAsync(user.Id, OneTimeTokenPurpose.PasswordReset, ct);
             var rawToken = CreateOneTimeToken(user, OneTimeTokenPurpose.PasswordReset, TimeSpan.FromMinutes(_account.PasswordResetTokenLifetimeMinutes));
             audit.Record(AuditEvents.PasswordResetRequested, user.Id);
-            await unitOfWork.SaveChangesAsync(ct);
-
             var link = $"{_account.FrontendBaseUrl.TrimEnd('/')}/reset-password?token={Uri.EscapeDataString(rawToken)}";
-            await SendSafelyAsync(new EmailMessage(
+            outbox.EnqueueEmail(new EmailMessage(
                 user.Email,
                 "Reset your password",
-                $"Use this link to choose a new password. It expires in {_account.PasswordResetTokenLifetimeMinutes} minutes and works once:\n\n{link}\n\nIf you did not ask for this, ignore this email."), ct);
+                $"Use this link to choose a new password. It expires in {_account.PasswordResetTokenLifetimeMinutes} minutes and works once:\n\n{link}\n\nIf you did not ask for this, ignore this email."));
+            await unitOfWork.SaveChangesAsync(ct);
         }
 
         return new MessageResponse(GenericEmailSentMessage);
@@ -162,9 +162,8 @@ public sealed class AccountService(
         user.ConfirmEmail(Now);
         await authentication.RevokeAllSessionsAsync(user, RevocationReasons.PasswordReset, ct);
         audit.Record(AuditEvents.PasswordReset, user.Id);
+        outbox.EnqueueEmail(PasswordChangedEmail(user.Email));
         await unitOfWork.SaveChangesAsync(ct);
-
-        await SendSafelyAsync(PasswordChangedEmail(user.Email), ct);
         return new MessageResponse("Password has been reset. Sign in with the new password.");
     }
 
@@ -196,9 +195,8 @@ public sealed class AccountService(
         user.SetPasswordHash(hasher.Hash(user, request.NewPassword), Now);
         await authentication.RevokeAllSessionsAsync(user, RevocationReasons.PasswordChanged, ct);
         audit.Record(AuditEvents.PasswordChanged, user.Id);
+        outbox.EnqueueEmail(PasswordChangedEmail(user.Email));
         await unitOfWork.SaveChangesAsync(ct);
-
-        await SendSafelyAsync(PasswordChangedEmail(user.Email), ct);
         return new MessageResponse("Password changed. All sessions were signed out; sign in again.");
     }
 
@@ -228,17 +226,4 @@ public sealed class AccountService(
 
     private static EmailMessage PasswordChangedEmail(string to) =>
         new(to, "Your password was changed", "The password for your account was just changed and all devices were signed out. If this was not you, reset your password immediately.");
-
-    /// <summary>Email problems must not break the flow (or reveal anything); they are logged and can be retried.</summary>
-    private async Task SendSafelyAsync(EmailMessage message, CancellationToken ct)
-    {
-        try
-        {
-            await email.SendAsync(message, ct);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            logger.LogError(ex, "Failed to send email '{Subject}'", message.Subject);
-        }
-    }
 }

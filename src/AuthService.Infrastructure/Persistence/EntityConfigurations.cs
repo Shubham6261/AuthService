@@ -169,3 +169,20 @@ internal sealed class SigningKeyConfiguration : IEntityTypeConfiguration<Signing
         b.Ignore(k => k.IsActive);
     }
 }
+
+internal sealed class OutboxMessageConfiguration : IEntityTypeConfiguration<AuthService.Domain.Outbox.OutboxMessage>
+{
+    public void Configure(EntityTypeBuilder<AuthService.Domain.Outbox.OutboxMessage> b)
+    {
+        b.ToTable("outbox_messages");
+        b.HasKey(m => m.Id);
+        b.Property(m => m.Type).HasMaxLength(64).IsRequired();
+        b.Property(m => m.Payload).IsRequired();
+        b.Property(m => m.Status).HasConversion<int>();
+        b.Property(m => m.LastError).HasMaxLength(2000);
+
+        // The worker's query: "Pending messages that are due, oldest first".
+        b.HasIndex(m => new { m.Status, m.NextAttemptAtUtc });
+        b.HasIndex(m => m.LockId);
+    }
+}

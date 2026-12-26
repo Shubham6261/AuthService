@@ -1,5 +1,6 @@
 using AuthService.Application.Abstractions;
 using AuthService.Api.Endpoints;
+using AuthService.Infrastructure.Outbox;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -68,6 +69,10 @@ public class AuthApiFactory : WebApplicationFactory<Program>
         ["ExternalAuth:GitHub:ClientSecret"] = "test-github-secret",
         ["ExternalAuth:AllowedReturnUrls:0"] = "https://app.test/auth/callback",
         ["Cors:AllowedOrigins:0"] = "https://app.test",
+        // The hosted outbox worker is off here; DrainOutboxStartupFilter delivers after each request instead, so tests
+        // can assert on emails and MongoDB audit events right after the call. OutboxWorkerTests covers the real worker.
+        ["Outbox:EnableWorker"] = "false",
+        ["Outbox:InProcessRetryDelayMilliseconds"] = "1",
     };
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -80,6 +85,7 @@ public class AuthApiFactory : WebApplicationFactory<Program>
 
         builder.ConfigureTestServices(services =>
         {
+            services.AddTransient<IStartupFilter, DrainOutboxStartupFilter>();
             services.RemoveAll<TimeProvider>();
             services.AddSingleton<TimeProvider>(Time);
             services.RemoveAll<IEmailSender>();
@@ -91,6 +97,9 @@ public class AuthApiFactory : WebApplicationFactory<Program>
                 o.SchemeMap[ExternalAuthEndpoints.ExternalCookieScheme].HandlerType = typeof(FakeExternalHandler));
         });
     }
+
+    /// <summary>Delivers every due outbox message now (what the background worker does in the running service).</summary>
+    public Task<int> DeliverOutboxAsync() => Services.GetRequiredService<OutboxProcessor>().ProcessUntilEmptyAsync(CancellationToken.None);
 
     public HttpClient CreateNoRedirectClient() => CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
 
@@ -151,4 +160,22 @@ public sealed class RateLimitedApiFactory : AuthApiFactory
             next(app);
         };
     }
+}
+
+/// <summary>
+/// After each request, delivers what the request put in the outbox, like the worker does a few milliseconds after
+/// the commit in the running service. The client gets the response only after this ran, so assertions see the
+/// emails and MongoDB audit events without polling.
+/// </summary>
+internal sealed class DrainOutboxStartupFilter : IStartupFilter
+{
+    public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+    {
+        app.Use(async (context, nextMiddleware) =>
+        {
+            await nextMiddleware(context);
+            await context.RequestServices.GetRequiredService<OutboxProcessor>().ProcessUntilEmptyAsync(CancellationToken.None);
+        });
+        next(app);
+    };
 }

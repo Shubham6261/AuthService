@@ -21,6 +21,7 @@
     <PackageReference Include="Otp.NET" />
     <PackageReference Include="Microsoft.Bcl.Cryptography" />
     <PackageReference Include="MailKit" />
+    <PackageReference Include="Polly.Core" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="AuthService.UnitTests" />

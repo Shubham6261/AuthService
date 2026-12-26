@@ -144,32 +144,4 @@ public class AccountServiceTests : IAsyncLifetime
         (await _host.InScopeAsync(sp => sp.GetRequiredService<AuthenticationService>().LoginAsync(new LoginRequest("change@test.com", Passwords.Strong), default)))
             .Error.ShouldBe(Errors.InvalidCredentials);
     }
-
-    [Fact]
-    public async Task Email_failures_do_not_break_registration()
-    {
-        await using var host = await TestHost.CreateAsync();
-        using var scope = host.Services.CreateScope();
-        var failing = new FailingEmailSender();
-        var service = ActivatorUtilitiesCreate(scope.ServiceProvider, failing);
-
-        var result = await service.RegisterAsync(new RegisterRequest("mailfail@test.com", Passwords.Strong), default);
-
-        result.IsSuccess.ShouldBeTrue();
-        failing.Attempts.ShouldBe(1);
-    }
-
-    private static AccountService ActivatorUtilitiesCreate(IServiceProvider sp, IEmailSender sender) =>
-        ActivatorUtilities.CreateInstance<AccountService>(sp, sender);
-
-    private sealed class FailingEmailSender : IEmailSender
-    {
-        public int Attempts { get; private set; }
-
-        public Task SendAsync(EmailMessage message, CancellationToken ct)
-        {
-            Attempts++;
-            throw new InvalidOperationException("SMTP down");
-        }
-    }
 }
