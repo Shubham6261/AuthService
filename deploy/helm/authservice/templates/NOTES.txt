@@ -1,0 +1,12 @@
+AuthService {{ .Chart.AppVersion }} is deployed as {{ include "authservice.fullname" . }}.
+
+{{- if not .Values.existingSecret }}
+
+WARNING: existingSecret is empty, so the pods have no database / Redis / MongoDB connection strings and will not
+become ready. Create a Secret with those keys and set existingSecret (see values.yaml).
+{{- end }}
+
+Check it:
+  kubectl port-forward svc/{{ include "authservice.fullname" . }} 8080:{{ .Values.service.port }}
+  curl http://localhost:8080/health/ready
+  curl http://localhost:8080/.well-known/openid-configuration

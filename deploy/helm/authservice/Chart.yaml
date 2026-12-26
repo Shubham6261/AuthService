@@ -1,0 +1,9 @@
+apiVersion: v2
+name: authservice
+description: AuthService, a .NET 10 authentication microservice (JWT, OAuth 2.0, MFA, RBAC), on Kubernetes.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords: [authentication, oauth2, jwt, dotnet]
+sources:
+  - https://github.com/Shubham6261/AuthService

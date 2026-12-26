@@ -1,0 +1,124 @@
+# Default values for the AuthService chart. Secrets are never put here: create a Kubernetes Secret yourself (or with
+# External Secrets / Sealed Secrets) and name it in existingSecret. See README section 13 (Kubernetes with Helm).
+
+replicaCount: 2
+
+image:
+  repository: auth-service
+  # Defaults to the chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# Name of an existing Secret whose keys become environment variables (envFrom). Expected keys, for example:
+#   ConnectionStrings__Database   Server=...;Database=AuthService;User Id=...;Encrypt=True
+#   Database__Password            SQL password (or put it in the connection string)
+#   ConnectionStrings__Redis      redis:6379,password=...,ssl=True,abortConnect=false
+#   Mongo__ConnectionString       mongodb+srv://...
+#   Seed__AdminEmail / Seed__AdminPassword, Email__Smtp__Password, ExternalAuth__Google__ClientSecret, ...
+existingSecret: ""
+
+# Plain (non-secret) settings, rendered into a ConfigMap and loaded with envFrom. Any appsettings key works, written
+# with "__" for nesting.
+config:
+  ASPNETCORE_ENVIRONMENT: Production
+  Database__Provider: SqlServer
+  # Run migrations as a release step instead (see README); one replica migrating at start-up is also safe because
+  # EF Core takes a migration lock, but it slows every rollout.
+  Database__MigrateOnStartup: "false"
+  Mongo__Database: authservice
+  # More than one replica: share the rate-limit counters through Redis (falls back to in-memory if Redis is down).
+  RateLimiting__Store: Redis
+  # TLS ends at the ingress; the pod speaks plain HTTP.
+  Security__UseHttpsRedirection: "false"
+  # Trust X-Forwarded-For only from the ingress controller's pod network (set to your cluster's pod CIDR), otherwise
+  # every client looks like the ingress IP to the per-IP rate limits.
+  Security__KnownProxies__0: "10.0.0.0/8"
+  Jwt__Issuer: "https://auth.example.com"
+  Account__FrontendBaseUrl: "https://app.example.com"
+  Email__Provider: Smtp
+
+service:
+  type: ClusterIP
+  port: 80
+
+containerPort: 8080
+
+ingress:
+  enabled: false
+  className: nginx
+  annotations: {}
+  hosts:
+    - host: auth.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: auth-example-com-tls
+  #    hosts: [auth.example.com]
+
+# PBKDF2 (210,000 iterations) makes login CPU-bound: about 70 ms of one core per sign-in (see loadtests/).
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    memory: 512Mi
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+probes:
+  liveness:
+    path: /health/live
+    periodSeconds: 10
+    failureThreshold: 3
+  readiness:
+    # SQL Server, MongoDB and Redis reachable.
+    path: /health/ready
+    periodSeconds: 10
+    failureThreshold: 3
+  startup:
+    path: /health/live
+    periodSeconds: 2
+    failureThreshold: 30
+
+podSecurityContext:
+  runAsNonRoot: true
+  # The chiseled image runs as the non-numeric user "app"; Kubernetes needs its numeric id to verify "non-root".
+  runAsUser: 1654
+  runAsGroup: 1654
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Spread replicas over nodes so one node failure does not take the service down.
+topologySpread:
+  enabled: true
+  maxSkew: 1
+  topologyKey: kubernetes.io/hostname
