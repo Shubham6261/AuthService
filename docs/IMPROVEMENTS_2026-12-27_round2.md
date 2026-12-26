@@ -1,4 +1,4 @@
-# AuthService improvements, 28 Dec 2026
+# AuthService improvements, 27 Dec 2026 (round 2)
 
 A scaling and verification pass: Redis-backed rate limiting shared by every instance (with a safe fallback), the
 real-infrastructure tests running in CI through Testcontainers, k6 load tests with measured results, architecture
@@ -6,7 +6,7 @@ diagrams in the README and a Helm chart. Every code change has tests; the archit
 
 ## Numbers
 
-| | Before (27 Dec, `acb7746`) | After (28 Dec) |
+| | Before (27 Dec, `acb7746`) | After (27 Dec (round 2)) |
 |---|---|---|
 | Tests | 279 (179 unit + 100 integration, 8 on real SQL Server + MongoDB) | **290** (179 unit + 111 integration, 11 on real SQL Server + MongoDB + Redis) |
 | Real-infrastructure tests in CI | 8 skipped (no databases on the runner) | **11 run, 0 skipped** (Testcontainers) |

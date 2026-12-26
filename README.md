@@ -925,7 +925,7 @@ dotnet test --collect:"XPlat Code Coverage" --settings coverlet.runsettings --re
 dotnet reportgenerator -reports:"TestResults/**/coverage.cobertura.xml" -targetdir:coverage-report -reporttypes:"Html;TextSummary"
 ```
 
-Latest run (28 Dec 2026; .NET SDK 10.0.405, runtime 10.0.16, macOS arm64, SQL Server 2025 + MongoDB + Redis 7
+Latest run (27 Dec 2026; .NET SDK 10.0.405, runtime 10.0.16, macOS arm64, SQL Server 2025 + MongoDB + Redis 7
 running locally; the same 290 tests also pass in GitHub Actions on Testcontainers, 0 skipped):
 
 | Suite | Tests | Result |
@@ -969,7 +969,7 @@ Coverage (coverlet, merged with ReportGenerator, generated EF migrations exclude
   endpoint reads and filters them; the MongoDB indexes and the TTL value; `/health/ready` with both checks; SQL
   Server unique-index errors (2601/2627) mapped to `UniqueConstraintException`; and 8 concurrent registrations of the
   same email creating exactly one user. Since 27 Dec also: delivering the same audit event twice stores one
-  MongoDB document (idempotent outbox handler). Since 28 Dec they run with Redis too (cache, denylist and the Redis
+  MongoDB document (idempotent outbox handler). Since the 27 Dec round-2 pass they run with Redis too (cache, denylist and the Redis
   rate limiter), plus three Redis tests: **two API instances share one per-email limit** (2 attempts on A + 1 on B,
   then both get 429), every counter key has a TTL, and 50 concurrent increments of the Lua counter give exactly
   1..50 without restarting the window.
@@ -1026,7 +1026,7 @@ RATE_LIMITING=true loadtests/run-local.sh rate-limit.js     # 401 x10 then 429 w
 | `login-refresh.js` | constant arrival rate (RATE/s, 45 s): login, `/users/me`, refresh | p95 login < 500 ms, refresh < 200 ms, errors < 1% |
 | `rate-limit.js` | 15 wrong-password logins for one email | first 10 get 401, the rest 429 with `Retry-After` |
 
-Measured on 28 Dec 2026 (k6 v2.4.0, Release build, API, databases and k6 on the same Apple M5 laptop with 10 cores,
+Measured on 27 Dec 2026 (k6 v2.4.0, Release build, API, databases and k6 on the same Apple M5 laptop with 10 cores,
 so k6 competes with the API for CPU; one instance; local numbers, not production capacity):
 
 | Run | Throughput | Latency | Errors |

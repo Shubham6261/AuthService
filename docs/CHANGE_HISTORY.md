@@ -6,16 +6,16 @@ Each pass that has its own detailed write-up links to it. **Future passes add a 
 
 | Date | Pass | Tests | Line coverage | Details |
 |---|---|---|---|---|
-| 28 Dec 2026 | Redis rate limiting + Testcontainers in CI + k6 + diagrams + Helm | 279 -> 290 | 94.0% -> 94.6% | [IMPROVEMENTS_2026-12-28.md](IMPROVEMENTS_2026-12-28.md) |
+| 27 Dec 2026 (round 2) | Redis rate limiting + Testcontainers in CI + k6 + diagrams + Helm | 279 -> 290 | 94.0% -> 94.6% | [IMPROVEMENTS_2026-12-27_round2.md](IMPROVEMENTS_2026-12-27_round2.md) |
 | 27 Dec 2026 | Performance (measured) + transactional outbox + sessions API | 247 -> 279 | 93.5% -> 94.0% | [IMPROVEMENTS_2026-12-27.md](IMPROVEMENTS_2026-12-27.md) |
 | 25 Dec 2026 | Security hardening | 239 -> 247 | 93.3% -> 93.5% | [IMPROVEMENTS_2026-12-25.md](IMPROVEMENTS_2026-12-25.md) |
 | 11 Dec 2026 | Initial build, then SQL Server + MongoDB | 232 -> 239 | 93.3% | commit messages + README |
 
 ---
 
-## 28 Dec 2026: distributed rate limiting, Testcontainers in CI, k6 load tests, diagrams, Helm
+## 27 Dec 2026 (round 2): distributed rate limiting, Testcontainers in CI, k6 load tests, diagrams, Helm
 
-Details: [IMPROVEMENTS_2026-12-28.md](IMPROVEMENTS_2026-12-28.md)
+Details: [IMPROVEMENTS_2026-12-27_round2.md](IMPROVEMENTS_2026-12-27_round2.md)
 
 | What changed | Why |
 |---|---|
