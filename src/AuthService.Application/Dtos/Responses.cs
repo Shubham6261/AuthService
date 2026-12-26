@@ -58,3 +58,17 @@ public sealed record CreateClientResponse(
     [property: JsonPropertyName("scopes")] IReadOnlyList<string> Scopes);
 
 public sealed record KeyRotationResponse(string ActiveKeyId);
+
+/// <summary>
+/// One signed-in session (a refresh-token family) of the current user, for a "devices" screen.
+/// IP and user agent are those of the latest sign-in or refresh in that session.
+/// </summary>
+public sealed record SessionResponse(
+    Guid Id,
+    string AuthMethod,
+    DateTime StartedAtUtc,
+    DateTime LastActiveAtUtc,
+    DateTime ExpiresAtUtc,
+    string? IpAddress,
+    string? UserAgent,
+    bool Current);

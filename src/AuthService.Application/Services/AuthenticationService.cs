@@ -215,6 +215,44 @@ public sealed class AuthenticationService(
         return Result.Success();
     }
 
+    /// <summary>The user's signed-in sessions (devices), newest activity first. The caller's own session is flagged.</summary>
+    public async Task<IReadOnlyList<SessionResponse>> ListSessionsAsync(Guid userId, Guid? currentSessionId, CancellationToken ct)
+    {
+        var active = await refreshTokens.GetActiveSessionsAsync(userId, Now, ct);
+        return active
+            .GroupBy(t => t.FamilyId)
+            .Select(family => family.MaxBy(t => t.CreatedAtUtc)!)
+            .OrderByDescending(t => t.CreatedAtUtc)
+            .Select(t => new SessionResponse(
+                t.FamilyId,
+                t.AuthMethod,
+                t.SessionStartedAtUtc,
+                t.CreatedAtUtc,
+                t.ExpiresAtUtc,
+                t.CreatedByIp,
+                t.UserAgent,
+                t.FamilyId == currentSessionId))
+            .ToList();
+    }
+
+    /// <summary>
+    /// Signs out one session of the user ("log out that device"): its refresh tokens are revoked and its access
+    /// tokens are denylisted by sid. Another user's session id gives 404, so ids cannot be probed.
+    /// </summary>
+    public async Task<Result> RevokeSessionAsync(Guid userId, Guid sessionId, CancellationToken ct)
+    {
+        var members = await refreshTokens.GetActiveByFamilyAsync(sessionId, Now, ct);
+        if (members.Count == 0 || members.Any(t => t.UserId != userId))
+        {
+            return Errors.SessionNotFound;
+        }
+
+        await RevokeFamilyAsync(sessionId, RevocationReasons.Logout, ct);
+        audit.Record(AuditEvents.SessionRevoked, userId, details: $"session={sessionId}");
+        await unitOfWork.SaveChangesAsync(ct);
+        return Result.Success();
+    }
+
     /// <summary>Issues tokens for an already-authenticated user (used by the external-login code exchange).</summary>
     public Task<TokenResponse> SignInExternalAsync(User user, string provider, CancellationToken ct) =>
         CompleteSignInAsync(user, AuthMethods.ExternalPrefix + provider, ct);

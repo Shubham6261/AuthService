@@ -99,6 +99,14 @@ internal sealed class RefreshTokenRepository(AuthDbContext db) : IRefreshTokenRe
             .Where(t => t.UserId == userId && t.RevokedAtUtc == null && t.ConsumedAtUtc == null && t.ExpiresAtUtc > nowUtc)
             .ToListAsync(ct);
 
+    public async Task<IReadOnlyList<RefreshToken>> GetActiveSessionsAsync(Guid userId, DateTime nowUtc, CancellationToken ct) =>
+        // Rotation keeps exactly one active token per family, so the active tokens ARE the sessions.
+        // Uses the (UserId, ExpiresAtUtc) index.
+        await db.RefreshTokens.AsNoTracking()
+            .Where(t => t.UserId == userId && t.RevokedAtUtc == null && t.ConsumedAtUtc == null && t.ExpiresAtUtc > nowUtc)
+            .OrderByDescending(t => t.CreatedAtUtc)
+            .ToListAsync(ct);
+
     public void Add(RefreshToken token) => db.RefreshTokens.Add(token);
 }
 

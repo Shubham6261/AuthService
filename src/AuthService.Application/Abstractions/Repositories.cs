@@ -31,6 +31,9 @@ public interface IRefreshTokenRepository
     Task<RefreshToken?> FindByHashAsync(string tokenHash, CancellationToken ct);
     Task<IReadOnlyList<RefreshToken>> GetActiveByFamilyAsync(Guid familyId, DateTime nowUtc, CancellationToken ct);
     Task<IReadOnlyList<RefreshToken>> GetActiveByUserAsync(Guid userId, DateTime nowUtc, CancellationToken ct);
+
+    /// <summary>The active token of each live session (family) of the user, read-only, newest activity first.</summary>
+    Task<IReadOnlyList<RefreshToken>> GetActiveSessionsAsync(Guid userId, DateTime nowUtc, CancellationToken ct);
     void Add(RefreshToken token);
 }
 

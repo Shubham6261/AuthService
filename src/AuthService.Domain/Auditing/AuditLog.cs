@@ -64,6 +64,7 @@ public static class AuditEvents
     public const string RefreshTokenReuseDetected = "token.refresh_reuse_detected";
     public const string Logout = "session.logout";
     public const string LogoutAll = "session.logout_all";
+    public const string SessionRevoked = "session.revoked";
     public const string ExternalLoginLinked = "external.linked";
     public const string RoleAssigned = "admin.role_assigned";
     public const string RoleRemoved = "admin.role_removed";

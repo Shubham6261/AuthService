@@ -244,4 +244,27 @@ public class AuthenticationServiceTests : IAsyncLifetime
         (await Auth(a => a.RefreshAsync(tokens.RefreshToken!, default))).IsFailure.ShouldBeTrue();
         (await Auth(a => a.LoginAsync(new LoginRequest("disabled@test.com", Passwords.Strong), default))).Error.ShouldBe(Errors.InvalidCredentials);
     }
+
+    [Fact]
+    public async Task Revoking_a_session_ends_it_audits_it_and_expired_sessions_are_not_listed()
+    {
+        var user = await _host.CreateUserAsync("devices@test.com", Passwords.Strong);
+        await LoginAsync("devices@test.com");
+        await LoginAsync("devices@test.com");
+
+        var sessions = await Auth(a => a.ListSessionsAsync(user.Id, null, default));
+        sessions.Count.ShouldBe(2);
+        sessions.ShouldAllBe(s => !s.Current);
+
+        (await Auth(a => a.RevokeSessionAsync(user.Id, sessions[0].Id, default))).IsSuccess.ShouldBeTrue();
+
+        (await Auth(a => a.ListSessionsAsync(user.Id, null, default))).ShouldHaveSingleItem().Id.ShouldBe(sessions[1].Id);
+        var events = await _host.InScopeAsync(sp => sp.GetRequiredService<AuthDbContext>().AuditLogs.AsNoTracking().Select(a => a.EventType).ToListAsync());
+        events.ShouldContain(AuditEvents.SessionRevoked);
+        (await _host.InScopeAsync(sp => sp.GetRequiredService<ITokenRevocationStore>().IsSessionRevokedAsync(sessions[0].Id, default))).ShouldBeTrue();
+
+        // After the refresh-token lifetime (7 days) the remaining session has expired and disappears from the list.
+        _host.Time.Advance(TimeSpan.FromDays(8));
+        (await Auth(a => a.ListSessionsAsync(user.Id, null, default))).ShouldBeEmpty();
+    }
 }

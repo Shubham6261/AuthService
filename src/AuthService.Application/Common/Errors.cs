@@ -42,6 +42,9 @@ public static class Errors
     public static readonly Error UserNotFound =
         new("user.not_found", "User not found.", ErrorType.NotFound);
 
+    public static readonly Error SessionNotFound =
+        new("session.not_found", "Session not found.", ErrorType.NotFound);
+
     public static readonly Error RoleNotFound =
         new("role.not_found", "Role not found.", ErrorType.NotFound);
 
