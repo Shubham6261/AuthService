@@ -38,3 +38,6 @@ appsettings.*.Local.json
 .run/
 logs/
 *.log
+
+# Internal deploy notes (private)
+deploy/DEPLOY_RUN_*.md
