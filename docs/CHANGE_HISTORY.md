@@ -6,9 +6,41 @@ Each pass that has its own detailed write-up links to it. **Future passes add a 
 
 | Date | Pass | Tests | Line coverage | Details |
 |---|---|---|---|---|
+| 28 Dec 2026 | Redis rate limiting + Testcontainers in CI + k6 + diagrams + Helm | 279 -> 290 | 94.0% -> 94.6% | [IMPROVEMENTS_2026-12-28.md](IMPROVEMENTS_2026-12-28.md) |
 | 27 Dec 2026 | Performance (measured) + transactional outbox + sessions API | 247 -> 279 | 93.5% -> 94.0% | [IMPROVEMENTS_2026-12-27.md](IMPROVEMENTS_2026-12-27.md) |
 | 25 Dec 2026 | Security hardening | 239 -> 247 | 93.3% -> 93.5% | [IMPROVEMENTS_2026-12-25.md](IMPROVEMENTS_2026-12-25.md) |
 | 11 Dec 2026 | Initial build, then SQL Server + MongoDB | 232 -> 239 | 93.3% | commit messages + README |
+
+---
+
+## 28 Dec 2026: distributed rate limiting, Testcontainers in CI, k6 load tests, diagrams, Helm
+
+Details: [IMPROVEMENTS_2026-12-28.md](IMPROVEMENTS_2026-12-28.md)
+
+| What changed | Why |
+|---|---|
+| `RateLimiting:Store=Redis`: fixed-window counters in Redis (atomic Lua `INCR` + `PEXPIRE`, one key per script, windows pipelined), `Retry-After` from the TTL; in-memory stays the default | Per-instance limits let an attacker get N times the limit with N instances |
+| Redis error or > 250 ms: the same limits in memory, Redis skipped for 15 s, warning + `auth.ratelimit.redis_fallbacks` metric | Never fail open, and an outage must not add a timeout to every request |
+| Testcontainers (SQL Server 2025, MongoDB 8, Redis 7) behind `AUTHSERVICE_IT_CONTAINERS=true`; CI sets it and pre-pulls images; local servers stay the fast path; Redis added to the real-infrastructure stack | The real-infrastructure tests were skipped in CI |
+| k6 scripts (`loadtests/`: smoke, read-heavy, login-refresh, rate-limit) + `run-local.sh`, results measured and documented | No load numbers; needed the login ceiling and the Redis limiter's cost |
+| README diagrams: components, token lifecycle, outbox sequence + state machine, rate-limiting flowchart | Explain the design at a glance |
+| Helm chart `deploy/helm/authservice` (HPA, PDB, probes, non-root read-only pod, secrets from an existing Secret), linted in CI | Kubernetes deployment path |
+
+| | Before | After |
+|---|---|---|
+| Tests | 279 (179 unit + 100 integration, 8 real-infra) | 290 (179 unit + 111 integration, 11 real-infra) |
+| Real-infra tests in CI | skipped | run (0 skipped) |
+| Line / branch / method coverage | 94.0% / 81.8% / 96.0% | 94.6% / 82.2% / 96.1% |
+| CI build-test job | 58 s | 76 s |
+
+| k6 (one instance, Apple M5 laptop, k6 on the same machine) | Result |
+|---|---|
+| Read-heavy (`/users/me` + JWKS, 50 users) | 8,997 req/s, `/users/me` p95 14.6 ms |
+| Same with the Redis limiter | 7,400 req/s, `/users/me` p95 15.3 ms (JWKS mean +1.4 ms) |
+| Sign-ins (login + me + refresh) | 60/s sustained (login p95 120 ms); saturated at 100/s |
+
+Commits: `c3c6d3d` (Redis limiter + Testcontainers harness), `484bdd2` (CI containers), `d39ec8f` (k6), `c072009` (Helm),
+then the CI Helm lint, README and docs commits.
 
 ---
 
