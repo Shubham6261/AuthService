@@ -6,15 +6,18 @@ so those services can check tokens on their own.
 
 Author: **Shubham Sharma**. License: MIT.
 
-> Status: code complete, **247 automated tests passing (158 unit + 89 integration, of which 7 run against a real
-> SQL Server 2025 and MongoDB), 93.5% line coverage, 80.7% branch coverage**, build has 0 warnings with
-> warnings-as-errors. Runs locally with `./run-local.sh` on SQL Server + MongoDB. Not deployed yet; the `deploy/`
+> Status: code complete, **279 automated tests passing (179 unit + 100 integration, of which 8 run against a real
+> SQL Server 2025 and MongoDB), 94.0% line coverage, 81.8% branch coverage**, build has 0 warnings with
+> warnings-as-errors. Hot paths are benchmarked with BenchmarkDotNet (section 12). Runs locally with `./run-local.sh` on SQL Server + MongoDB. Not deployed yet; the `deploy/`
 > folder holds ready-to-use (but so far unused) scripts for an Ubuntu VM.
 
 **Polyglot persistence:** SQL Server is the source of truth for users, roles, refresh tokens, signing keys and the
 Data Protection key ring (relational, transactional, unique constraints). MongoDB stores the security audit trail
 (append-only, high volume, flexible details, automatic expiry with a TTL index). Redis (optional) holds the token
 denylist.
+
+Every change pass is listed, newest first, with what changed, why, numbers and commits in
+[docs/CHANGE_HISTORY.md](docs/CHANGE_HISTORY.md).
 
 ---
 
@@ -45,7 +48,7 @@ denylist.
 |---|---------|-------------|
 | 1 | Registration | Email + password, password policy (length, character classes, built-in common/breached list, "no email inside password") |
 | 2 | Password hashing | ASP.NET Core Identity `PasswordHasher` = PBKDF2-HMAC-SHA512, 210,000 iterations, random salt; auto re-hash on login when parameters change |
-| 3 | Email verification | Single-use, 24 h, random token; only its SHA-256 hash is stored; console sender (dev) or SMTP (MailKit) |
+| 3 | Email verification | Single-use, 24 h, random token; only its SHA-256 hash is stored; console sender (dev) or SMTP (MailKit), delivered through the transactional outbox (row 25) |
 | 4 | Login | Short-lived **RS256 JWT** access token (15 min) + opaque **refresh token** (7 days, stored hashed) |
 | 5 | Refresh rotation + reuse detection | Every refresh consumes the old token; replaying a used token revokes the whole session ("token family"). Sliding 7-day window plus an **absolute 30-day session lifetime** |
 | 6 | Logout / logout everywhere | Revokes the session's refresh tokens, denylists the access token (`jti`) and the session (`sid`) |
@@ -56,16 +59,19 @@ denylist.
 | 11 | Account lockout | 5 failures (configurable), exponential cooldown (1, 2, 4... min, capped); generic errors so emails can't be enumerated |
 | 12 | RBAC | Roles hold permissions; endpoints require permissions via policies; admin API to list/lock/unlock users and assign/remove roles |
 | 13 | Google & GitHub login | OAuth 2.0 authorization code + **PKCE** + **state** via ASP.NET Core handlers; links or creates the local user, then issues our own tokens |
-| 14 | OIDC discovery + JWKS | `/.well-known/openid-configuration` and `/.well-known/jwks.json` with `kid`; key rotation keeps old keys published |
+| 14 | OIDC discovery + JWKS | `/.well-known/openid-configuration` and `/.well-known/jwks.json` with `kid`; key rotation keeps old keys published; both documents are serialized once and served with a strong `ETag` (`If-None-Match` gives `304`) |
 | 15 | Introspection + userinfo | RFC 7662 `/oauth/introspect` (client-authenticated) and `/api/v1/users/me` |
 | 16 | Client credentials | `/oauth/token` with `client_credentials` and `refresh_token`; machine clients with hashed secrets; `password` grant deliberately refused |
 | 17 | Rate limiting | Built-in ASP.NET Core RateLimiter: global per IP + per-IP and per-email limits on login/register/forgot-password/token/MFA step-up; the email is read from the body with or without `Content-Length` (chunked), and bodies over 16 KB on these endpoints get 413 |
 | 18 | Hardening | HTTPS redirection + HSTS, security headers, CORS from config, request size limits, ProblemDetails (RFC 7807) everywhere, FluentValidation |
 | 19 | Observability | Serilog JSON logs, correlation id, OpenTelemetry traces + metrics (OTLP optional), `/health/live` and `/health/ready` |
-| 20 | Audit log | Security events (login ok/failed, lockout, password/MFA changes, token reuse, admin actions) in **MongoDB** (indexes + TTL retention), written after the SQL commit; admin query API reads them back. Falls back to a SQL table when MongoDB is not configured |
+| 20 | Audit log | Security events (login ok/failed, lockout, password/MFA changes, token reuse, session revoked, admin actions) in **MongoDB** (indexes + TTL retention), saved in the SQL transaction through the outbox and copied to MongoDB by the worker (idempotent, retried while MongoDB is down); admin query API reads them back. Falls back to a SQL table when MongoDB is not configured |
 | 21 | Database | EF Core 10 on **SQL Server** (migrations applied on start when a flag is set, database created if missing); SQLite in-memory for the fast tests; admin seeded from config |
 | 22 | API docs | OpenAPI document + Scalar UI with the Bearer scheme configured |
 | 23 | Configuration | Options pattern with validation **on startup** (bad config = app refuses to start) |
+| 24 | Sessions (devices) API | `GET /api/v1/users/me/sessions` lists each signed-in device (start, last activity, expiry, IP, user agent, `current`); `DELETE .../sessions/{id}` signs one out (refresh tokens revoked, its access tokens denylisted by `sid`); another user's id gives 404 |
+| 25 | Transactional outbox | Emails and MongoDB audit events are saved in the same EF Core transaction as the change; a hosted `BackgroundService` delivers them with leases (safe on several instances), Polly retries + timeout, exponential backoff and a dead-letter state; email payloads encrypted at rest |
+| 26 | Measured performance | BenchmarkDotNet suite over the real HTTP pipeline (`benchmarks/`); revocation lookups pipelined, validation parameters and JWKS cached per key set, EF Core compiled queries on the hot lookups (numbers in section 12) |
 
 Also included: token revocation endpoint (RFC 7009, `/oauth/revoke`), Dockerfile (multi-stage, chiseled, non-root),
 docker-compose (API + SQL Server + MongoDB + Redis + MailHog), `run-local.sh` (start/stop/status/logs), nginx/systemd/deploy script for an Ubuntu VM, GitHub Actions CI.
@@ -112,6 +118,10 @@ Request pipeline (order matters):
 
 `ForwardedHeaders -> CorrelationId -> Serilog request log -> ExceptionHandler/ProblemDetails -> SecurityHeaders -> HSTS -> HttpsRedirection -> Routing -> CORS -> (email peek for rate limit) -> RateLimiter -> Authentication -> Authorization -> Endpoint (+ FluentValidation filter)`
 
+**Background work:** `OutboxWorker` (a hosted `BackgroundService` in the same process) delivers queued emails and
+MongoDB audit events from the `outbox_messages` table. Every instance may run it; leases stop two instances from
+delivering the same message at the same time.
+
 **Stateless API:** no session state in memory. Everything that must be shared lives in SQL Server (users, refresh
 tokens, signing keys, Data Protection key ring), MongoDB (audit events) or Redis (revocation lists). Any instance can serve any request.
 
@@ -133,6 +143,8 @@ tokens, signing keys, Data Protection key ring), MongoDB (audit events) or Redis
 | Validation | FluentValidation | 12.2.0 |
 | External login | `Microsoft.AspNetCore.Authentication.Google`, `AspNet.Security.OAuth.GitHub` | 10.0.16, 10.1.0 |
 | Email | MailKit | 5.0.0 |
+| Resilience | Polly.Core (retry with jitter + timeout for outbox deliveries) | 8.6.5 |
+| Benchmarks | BenchmarkDotNet (in-process toolchain) | 0.15.8 |
 | Logging | Serilog.AspNetCore (compact JSON) | 10.0.0 |
 | Telemetry | OpenTelemetry (.NET) + OTLP exporter | 1.21.0 |
 | API docs | Microsoft.AspNetCore.OpenApi + Scalar | 10.0.16, 3.4.3 |
@@ -158,10 +170,11 @@ auth-microservice/
 ├── Dockerfile, .dockerignore, docker-compose.yml, .env.example
 ├── .github/workflows/ci.yml    # restore, build, test + coverage, docker build
 ├── deploy/                     # nginx site, systemd unit, deploy.sh, env example, VM guide
-├── docs/                       # RESUME_SNIPPET.md, IMPROVEMENTS_2026-12-25.md (change log + talking points)
+├── docs/                       # CHANGE_HISTORY.md (index of every pass), IMPROVEMENTS_<date>.md, RESUME_SNIPPET.md
+├── benchmarks/AuthService.Benchmarks/  # BenchmarkDotNet: hot paths over the real HTTP pipeline
 ├── src/
 │   ├── AuthService.Domain/          # User, Role, RefreshToken, OneTimeToken, RecoveryCode,
-│   │                                # ExternalLogin, ServiceClient, AuditLog, SigningKey, LockoutPolicy
+│   │                                # ExternalLogin, ServiceClient, AuditLog, SigningKey, LockoutPolicy, OutboxMessage
 │   ├── AuthService.Application/     # services (Authentication, Account, Mfa, ExternalLogin,
 │   │   │                            # ClientCredentials, Introspection, Admin, UserProfile),
 │   │   ├── Abstractions/            # repository + security interfaces
@@ -170,8 +183,9 @@ auth-microservice/
 │   │   └── Dtos/, Options/, Common/ # requests/responses, options, Result/Error, telemetry
 │   ├── AuthService.Infrastructure/
 │   │   ├── Persistence/             # AuthDbContext, entity configs, repositories, UnitOfWork,
-│   │   │                            # DatabaseInitializer (migrate + seed + Mongo indexes), Migrations/ (SQL Server)
+│   │   │                            # CompiledQuery, DatabaseInitializer (migrate + seed + Mongo indexes), Migrations/ (SQL Server)
 │   │   ├── Auditing/                # MongoAuditLogRepository, AuditEventDocument, indexes, MongoOptions
+│   │   ├── Outbox/                  # OutboxWriter, OutboxProcessor + OutboxWorker (BackgroundService), handlers
 │   │   ├── Tokens/                  # SigningKeyStore (rotation), JwtTokenService, revocation store
 │   │   ├── Security/                # IdentityPasswordHasher, TotpService, DataProtection protector
 │   │   └── Email/                   # Console + SMTP senders
@@ -182,8 +196,8 @@ auth-microservice/
 │       ├── Observability/           # correlation id, health writer, Redis + MongoDB health checks
 │       └── Configuration/, Http/    # options, DI wiring, OpenAPI, ProblemDetails mapping, validation filter
 └── tests/
-    ├── AuthService.UnitTests/        # 158 tests
-    └── AuthService.IntegrationTests/ # 89 tests: 82 on SQLite in-memory + 7 on real SQL Server/MongoDB
+    ├── AuthService.UnitTests/        # 179 tests
+    └── AuthService.IntegrationTests/ # 100 tests: 92 on SQLite in-memory + 8 on real SQL Server/MongoDB
         └── RealInfrastructure/      # Category=RealInfrastructure, skipped when the servers are not reachable
 ```
 
@@ -331,6 +345,11 @@ In environment variables use `__` for nesting, e.g. `Jwt__Issuer`. Secrets go in
 | `ExternalAuth__GitHub__ClientId/ClientSecret` | (empty) | GitHub is enabled only when both are set |
 | `ExternalAuth__AllowedReturnUrls__0..n` | none | Front-end URLs allowed after external login |
 | `OpenTelemetry__ServiceName` / `OtlpEndpoint` | `auth-service` / empty | OTLP exporter (gRPC) when set |
+| `Outbox__EnableWorker` | `true` | Run the outbox worker in this instance (safe on every instance) |
+| `Outbox__BatchSize` / `PollIntervalSeconds` / `LeaseSeconds` | `50` / `5` / `60` | Messages per batch; poll when not woken by a commit; how long a claim lasts |
+| `Outbox__MaxAttempts` / `BaseRetryDelaySeconds` / `MaxRetryDelayMinutes` | `8` / `30` / `60` | Backoff 30 s, 1 min, 2 min ... capped at 60 min; parked as `Failed` after 8 attempts |
+| `Outbox__InProcessRetries` / `InProcessRetryDelayMilliseconds` / `DeliveryTimeoutSeconds` | `2` / `200` / `30` | Polly: quick retries with jitter inside one attempt, timeout per try |
+| `Outbox__RetentionHours` | `168` | Delivered messages are deleted after 7 days (failed ones are kept) |
 
 ---
 
@@ -376,6 +395,12 @@ curl -X POST $B/api/v1/auth/change-password -H "Authorization: Bearer $AT" -H 'C
 
 # Current user (also the OIDC userinfo endpoint)
 curl $B/api/v1/users/me -H "Authorization: Bearer $AT"
+
+# My sessions (devices): id, authMethod, startedAtUtc, lastActiveAtUtc, expiresAtUtc, ipAddress, userAgent, current
+curl $B/api/v1/users/me/sessions -H "Authorization: Bearer $AT"
+
+# Sign out one device (204; 404 if it is not one of mine)
+curl -X DELETE $B/api/v1/users/me/sessions/<sessionId> -H "Authorization: Bearer $AT"
 ```
 
 ### MFA
@@ -566,19 +591,22 @@ sequenceDiagram
     autonumber
     participant C as Client
     participant A as AuthService
+    participant W as Outbox worker
     participant M as Email
     participant R as Redis
     C->>A: POST /forgot-password {email}
-    A-->>C: 202 (same answer whether or not the email exists)
     A->>A: invalidate older reset tokens, store SHA-256 of a new one (30 min)
-    A->>M: link https://frontend/reset-password?token=...
+    A->>A: same transaction: outbox row with the encrypted email (link .../reset-password?token=...)
+    A-->>C: 202 (same answer whether or not the email exists)
+    W->>M: deliver the email (retries with backoff if SMTP fails)
     C->>A: POST /reset-password {token, newPassword}
     A->>A: token usable? password passes policy (incl. not containing the email)?
     A->>A: new PBKDF2 hash, new security stamp, clear lockout, mark email verified, consume token
     A->>A: revoke every refresh token of the user
     A->>R: publish new security stamp -> every old access token is rejected now
-    A->>M: "your password was changed"
+    A->>A: same transaction: outbox row "your password was changed"
     A-->>C: 200
+    W->>M: deliver it
 ```
 
 ---
@@ -639,7 +667,8 @@ removed in OAuth 2.1. Users sign in through `/api/v1/auth/login`; machines use `
 **Lockout vs enumeration.** Lockout stops online guessing, but a "your account is locked" message would confirm the
 account exists. So every failure (unknown email, wrong password, locked, disabled) returns the same 401 text, and
 unknown emails still pay for a dummy password hash so timing does not leak either. Registration and forgot-password
-always return 202 with the same body; the real owner gets an email instead. Lockout has an exponential, capped
+always return 202 with the same body; the real owner gets an email instead. Registering an email that is already taken
+also pays for a dummy hash (since 27 Dec), so it takes as long as a real registration. Lockout has an exponential, capped
 cooldown so an attacker cannot lock someone out forever (and per-email rate limits slow down the attempt).
 
 **Keys and secrets.** Signing keys live in the database (private key encrypted with ASP.NET Core Data Protection),
@@ -658,13 +687,48 @@ period. MongoDB fits that: cheap inserts, a TTL index deletes old events with no
 never bloats or locks the transactional tables. The application layer only sees `IAuditLogRepository`, so the
 store is a configuration choice (without `Mongo:ConnectionString` the SQL table is used, which keeps tests simple).
 
-**Audit writes happen after the SQL commit, and never fail the request.** Two databases cannot share a transaction
-(no distributed transaction here). Events are buffered per request and inserted in one batch only after
-`SaveChanges` succeeds, so there is never an audit record for a change that was rolled back. If MongoDB is down, the
-login still works and the event is written to the error log instead; readiness reports MongoDB as unhealthy. The
-trade-off: an event can be lost if the process dies between the commit and the insert. If the audit trail had to be
-complete (compliance), I would add a transactional outbox: write the event to an SQL outbox table in the same
-transaction, and let a background worker copy it to MongoDB.
+**Transactional outbox for emails and MongoDB audit events.** Two databases (or a database and an SMTP server)
+cannot share a transaction. Before 27 Dec, emails were sent inline in the request (a slow or failing SMTP server
+made the request slow, and a failed email was only logged), and MongoDB audit events were inserted after the SQL
+commit (lost if the process died in between or MongoDB was down). Now both are rows in `outbox_messages`, added to
+the same EF Core `SaveChanges` as the change itself: if the change rolls back, the message never exists; if it
+commits, the message is durable. `OutboxWorker` (a hosted `BackgroundService`) is woken right after the commit and
+delivers the messages:
+- **Claim with a lease:** one `UPDATE ... SET LockedUntilUtc, LockId WHERE Id IN (...) AND not leased` claims a
+  batch atomically, so two instances never deliver the same message at once, and a crashed worker's lease just
+  runs out. No distributed lock service needed.
+- **Retries at two levels:** Polly retries a delivery twice within a few hundred ms (with jitter) for blips, with a
+  timeout per try; if that fails, the message is rescheduled with exponential backoff (30 s, 1 min, 2 min ... capped
+  at 1 h) and parked as `Failed` after 8 attempts, kept for inspection.
+- **At-least-once, so handlers are idempotent:** the MongoDB document id is the audit event id, so a repeated
+  insert hits the unique `_id` and counts as done. An email can, rarely, be sent twice (the provider accepted it,
+  then the process died before marking it processed); that is the accepted trade-off.
+- **No secrets at rest:** email bodies contain one-time links, whose tokens the database otherwise stores only as
+  hashes. The payload is encrypted with Data Protection and cleared once delivered; delivered rows are deleted
+  after 7 days.
+- **Trade-off:** the admin audit endpoint reads MongoDB, so a brand-new event appears there after the worker ran
+  (normally milliseconds): eventual consistency. And the extra INSERT is one more row in the same transaction.
+
+**Measure before optimizing.** I wrote a BenchmarkDotNet suite that drives the real HTTP pipeline (TestServer) on
+two stacks, SQLite + in-memory cache (pure CPU) and local SQL Server + Redis + MongoDB (real round trips), and ran
+it before and after each change. What paid off: running the three revocation lookups (jti, sid, security stamp)
+concurrently, which pipelines them on the Redis multiplexer (one round trip instead of three); building the JwtBearer
+configuration and the introspection `TokenValidationParameters` once per key snapshot instead of per request;
+pre-serializing JWKS/discovery with an ETag; compiled queries and a no-tracking read for the profile. Login is
+dominated by PBKDF2 (about 64 ms of CPU by design) and was left alone. Response compression was deliberately not
+added: the responses are small and contain secrets, and compressing secrets next to attacker-influenced data over
+TLS is the BREACH pattern.
+
+**Compiled queries are bound to a provider.** An EF Core compiled query keeps the executor of the database
+provider it first ran on. Production uses one provider, but the test suite runs SQLite and SQL Server in one
+process, and a static compiled query broke registration on SQL Server (500) only when the SQLite tests ran first.
+`CompiledQuery<T>` keeps one compiled query per provider name.
+
+**Sessions API from data that already existed.** Each refresh-token family is a session and rotation keeps exactly
+one active token per family, so "my devices" is a read-only query on the existing `(UserId, ExpiresAtUtc)` index;
+IP and user agent were already stored on every token. Signing out a device reuses the logout path (revoke the family
++ `sid` denylist), so its access tokens stop working immediately, not after 15 minutes. Another user's session id
+returns 404 (not 403), so ids cannot be probed.
 
 **Rate limiting needs the email, but the limiter runs before model binding.** A small middleware peeks at the
 JSON body of the rate-limited endpoints to find `email`, then rewinds the stream so the endpoint still reads it. It
@@ -682,11 +746,11 @@ the code easy to read and debug. MediatR/CQRS can be introduced if cross-cutting
 | ASVS area | What is in place |
 |---|---|
 | V2 Authentication | Min 10 chars, max 128, character classes, built-in breached/common list, no email in password; PBKDF2-SHA512 210k iterations; lockout with exponential cooldown; generic errors; dummy hash for unknown users; TOTP MFA with replay protection and hashed recovery codes; wrong TOTP codes (login and step-up) count towards the lockout; notification email on password change and on duplicate registration |
-| V3 Session management | Short JWTs; rotating refresh tokens with reuse detection; absolute 30-day session lifetime; logout and logout-all revoke server-side state; all sessions end on password change/reset and admin lock |
+| V3 Session management | Short JWTs; rotating refresh tokens with reuse detection; absolute 30-day session lifetime; logout and logout-all revoke server-side state; users can list their sessions (devices) and sign out any one of them; all sessions end on password change/reset and admin lock |
 | V4 Access control | Deny by default (default policy requires a user token); permission-based policies; admin cannot lock themselves or drop their own Admin role; machine tokens cannot call user endpoints |
 | V5 Validation | FluentValidation on every body; request size limit; JSON only (OAuth endpoints form only, otherwise 415) |
 | V6 Cryptography | RS256 (2048-bit RSA) with `kid`; only RS256 accepted (no `alg: none`, no HS/RS confusion); CSPRNG for every token; constant-time comparisons; secrets encrypted at rest |
-| V7 Errors and logging | RFC 7807 everywhere; no stack traces to clients; structured JSON logs; audit trail (MongoDB); tokens never logged (outside the Development console email sender) |
+| V7 Errors and logging | RFC 7807 everywhere; no stack traces to clients; structured JSON logs; audit trail (MongoDB, fed through a transactional outbox so committed events are not lost); tokens never logged (outside the Development console email sender) |
 | V8 Data protection | `Cache-Control: no-store` on API responses; only hashes of tokens stored |
 | V9 Communications | HTTPS redirection, HSTS (1 year), TLS at nginx (TLS 1.2/1.3) |
 | V13 API | CORS allow-list, no credentials mode; rate limiting with 429 + `Retry-After` |
@@ -716,6 +780,12 @@ protected by `state`, `SameSite=Lax`, `HttpOnly` and `Secure`.
   N times higher. The global backstop is the database-backed lockout; nginx also has `limit_req`. For strict global
   limits use a Redis-backed limiter or an API gateway.
 - **Password hashing is CPU-bound** (by design). Scale out CPU or lower nothing: it is the main cost of `/login`.
+- **Revocation checks cost one Redis round trip, not three:** the jti, sid and security-stamp lookups are started
+  together and pipelined on the shared multiplexer (measured: 691 -> 201 us per token validation on local Redis).
+- **JWKS and discovery are cacheable:** served from pre-serialized bytes with `Cache-Control` and a strong `ETag`,
+  so downstream services and proxies revalidate with `If-None-Match` and get `304` without a body.
+- **Background delivery scales with the instances:** every instance can run the outbox worker; claims use a lease
+  in the database, so there is no leader election and no double delivery while a lease is held.
 
 ---
 
@@ -729,18 +799,18 @@ dotnet test --collect:"XPlat Code Coverage" --settings coverlet.runsettings --re
 dotnet reportgenerator -reports:"TestResults/**/coverage.cobertura.xml" -targetdir:coverage-report -reporttypes:"Html;TextSummary"
 ```
 
-Latest run (25 Dec 2026; .NET SDK 10.0.405, runtime 10.0.16, macOS arm64, SQL Server 2025 + MongoDB running locally):
+Latest run (27 Dec 2026; .NET SDK 10.0.405, runtime 10.0.16, macOS arm64, SQL Server 2025 + MongoDB running locally):
 
 | Suite | Tests | Result |
 |---|---|---|
-| Unit (SQLite in-memory) | 158 | all passed |
-| Integration, fast (TestServer + SQLite in-memory) | 82 | all passed |
-| Integration, real infrastructure (TestServer + SQL Server 2025 + MongoDB) | 7 | all passed |
-| **Total** | **247** | **0 failed, 0 skipped** |
+| Unit (SQLite in-memory) | 179 | all passed |
+| Integration, fast (TestServer + SQLite in-memory) | 92 | all passed |
+| Integration, real infrastructure (TestServer + SQL Server 2025 + MongoDB) | 8 | all passed |
+| **Total** | **279** | **0 failed, 0 skipped** |
 
 Coverage (coverlet, merged with ReportGenerator, generated EF migrations excluded):
-**93.5% line, 80.7% branch, 95.8% method.** Per assembly (line): Domain 97.7%, Application 93.5%,
-Api 92.9%, Infrastructure 92.2%.
+**94.0% line, 81.8% branch, 96.0% method.** Per assembly (line): Domain 98.0%, Application 93.6%,
+Api 93.2%, Infrastructure 93.7%.
 
 **Strategy**
 
@@ -748,14 +818,20 @@ Api 92.9%, Infrastructure 92.2%.
   `FakeTimeProvider` to move time (lockout cooldowns, token expiry, key rotation, TOTP steps). They cover: password
   policy, PBKDF2 hashing and re-hash, token hashing, JWT signing/validation (alg, `kid`, expiry, clock skew,
   tampering, `alg:none`, revocation, key rotation and unpublishing), refresh rotation, reuse detection, concurrent
-  refresh, the absolute session lifetime, lockout maths, TOTP (drift, replay, recovery codes, step-up lockout), account flows, external-login linking rules
+  refresh, the absolute session lifetime, the revocation checks running concurrently, the transactional outbox
+  (atomic with the change, encrypted payload, retry with backoff, dead letter, lease, purge, unknown types),
+  session listing/revocation,  refresh, the absolute session lifetime, lockout maths, TOTP (drift, replay, recovery codes, step-up lockout), account flows, external-login linking rules
   (including the pre-account-takeover case), client credentials, introspection, validators and seeding.
 - *Integration tests* boot the real API with `WebApplicationFactory` (TestServer) on in-memory SQLite: full
   register → verify → login → refresh → reuse → logout flow, logout-all, change/forgot/reset password, MFA enroll +
   login + recovery codes, RBAC (401/403/200), admin lock/unlock/roles/audit, key rotation + JWKS, lockout, rate
   limiting (429 + `Retry-After`, per-email limit on chunked requests, 413 for oversized bodies), MFA step-up lockout (403), discovery + verifying our JWT with only the JWKS (like a downstream service),
   introspection, client credentials, revocation, external login (challenge redirect contains PKCE + state; the
-  provider step is replaced by a fake handler), health, security headers, CORS, correlation id, OpenAPI.
+  provider step is replaced by a fake handler), health, security headers, CORS, correlation id, OpenAPI, the
+  sessions API (list, flag current, sign out a device, 404 for others), JWKS/discovery ETag + 304 (and a new ETag
+  after key rotation), the real hosted outbox worker delivering an email, and sign-in while MongoDB is down (the
+  audit event waits in the outbox). The fast suite drains the outbox after each request so assertions are
+  deterministic; one test class runs the real `BackgroundService` instead.
 - *Real-infrastructure tests* (`tests/AuthService.IntegrationTests/RealInfrastructure`, trait
   `Category=RealInfrastructure`) boot the same API on **real SQL Server and MongoDB**. Each run creates throw-away
   databases (`AuthService_IT_<id>`, `authservice_it_<id>`) and drops them afterwards. They check that the SQL Server
@@ -763,10 +839,39 @@ Api 92.9%, Infrastructure 92.2%.
   SQL Server; that audit events land in MongoDB (not SQL), with standard UUIDs and BSON dates, and that the admin
   endpoint reads and filters them; the MongoDB indexes and the TTL value; `/health/ready` with both checks; SQL
   Server unique-index errors (2601/2627) mapped to `UniqueConstraintException`; and 8 concurrent registrations of the
-  same email creating exactly one user.
+  same email creating exactly one user. Since 27 Dec also: delivering the same audit event twice stores one
+  MongoDB document (idempotent outbox handler).
 - **They skip themselves** (custom `[RealInfrastructureFact]`) when a server is not reachable or no SQL password is
   available, so `dotnet test` stays green anywhere. Settings: `AUTHSERVICE_IT_SQL_PASSWORD` (or the API's
   user-secret `Database:Password`), optional `AUTHSERVICE_IT_SQL` and `AUTHSERVICE_IT_MONGO`.
+
+**Benchmarks** (`benchmarks/AuthService.Benchmarks`, BenchmarkDotNet 0.15.8, in-process toolchain, 3 warm-up + 10
+measured iterations; Release build, Apple Silicon Mac, .NET 10.0.16). Each benchmark drives the real HTTP pipeline
+(TestServer) or the real validator, on two stacks: **InMemory** = SQLite in-memory + in-memory cache (the service's
+own CPU cost) and **Real** = local Docker SQL Server 2025 + Redis 7 + MongoDB (real network round trips). Mean per
+operation, before (commit `f44f0df`) and after this pass (27 Dec):
+
+```bash
+dotnet run -c Release --project benchmarks/AuthService.Benchmarks -- --filter '*'   # needs the containers for "Real"
+```
+
+| Operation | Stack | Before | After | Allocated before / after |
+|---|---|---:|---:|---|
+| Validate access token (introspection path) | Real (Redis) | 691 us | **201 us** | 16.4 / 16.1 KB |
+| Validate access token | InMemory | 19.8 us | 17.3 us | 13.5 / 13.1 KB |
+| `GET /api/v1/users/me` (Bearer) | Real | 1,708 us | **1,093 us** | 235.9 / 214.8 KB |
+| `GET /api/v1/users/me` (Bearer) | InMemory | 263 us | 174 us | 181.9 / 160.6 KB |
+| `POST /api/v1/auth/refresh` (rotation) | Real | 3.47 ms | 3.09 ms | 296.4 / 281.9 KB |
+| `POST /api/v1/auth/refresh` (rotation) | InMemory | 1.10 ms | 0.89 ms | 239.0 / 225.8 KB |
+| `GET /.well-known/jwks.json` | InMemory | 20.3 us | 13.5 us | 19.8 / 19.4 KB |
+| `GET /.well-known/openid-configuration` | InMemory | 16.8 us | 11.1 us | 21.6 / 19.9 KB |
+| `POST /api/v1/auth/login` (PBKDF2 210k) | Real | 75.8 ms | 71.2 ms | 296.2 / 508.5 KB |
+| `POST /api/v1/auth/login` (PBKDF2 210k) | InMemory | 65.3 ms | 64.6 ms | 236.2 / 238.2 KB |
+
+Reading the numbers: the token-validation win is the concurrent revocation lookups (three Redis round trips become
+one pipelined batch). Login is PBKDF2-bound by design; on the real stack it got about 4.6 ms faster because the
+MongoDB audit insert left the request (the outbox worker does it), while allocations went up because the audit
+event is now serialized into an outbox row. These are local before/after numbers, not production capacity figures.
 
 ---
 
@@ -865,10 +970,11 @@ keys and the Data Protection key ring, so treat backups as secrets).
     volume, rarely read, has a retention period and loosely structured details (MongoDB with a TTL index). Keeping
     audit writes out of SQL Server also keeps the transactional tables small and their locks short. The code depends
     only on `IAuditLogRepository`, so a single-database setup still works by configuration.
-39. **How do you keep SQL Server and MongoDB consistent without a distributed transaction?** I don't use 2PC. The
-    audit events are buffered during the request and inserted after the SQL commit, so a rolled-back change never
-    produces an event. A MongoDB failure is logged and does not fail the login. If every event had to be guaranteed,
-    I would use a transactional outbox (same SQL transaction, background relay to MongoDB, idempotent by event id).
+39. **How do you keep SQL Server and MongoDB consistent without a distributed transaction?** I don't use 2PC. Since 27 Dec
+    the audit events go through a transactional outbox: they are rows written in the same SQL transaction as the
+    change, and a background worker copies them to MongoDB, idempotent by event id. A rolled-back change never
+    produces an event, and a committed one is not lost while MongoDB is down (the login still succeeds; the worker
+    retries with backoff). The cost is eventual consistency for the admin audit view.
 40. **Which MongoDB indexes did you create and why?** `{userId: 1, occurredAt: -1}` for "this user's history, newest
     first"; `{eventType: 1, occurredAt: -1}` for "all lockouts / token reuse events"; and a TTL index on
     `occurredAt` (`expireAfterSeconds` = retention) so MongoDB deletes old events itself. They are created
@@ -906,6 +1012,28 @@ keys and the Data Protection key ring, so treat backups as secrets).
     the body, and the middleware skipped requests without a `Content-Length` header (chunked) or with a padded body.
     Fix: always read up to 16 KB, refuse larger bodies with 413. The tests simulate Kestrel's null
     `Content-Length`, because the in-memory TestServer always fills it in.
+49. **What is a transactional outbox, and why did you need one?** Saving to SQL and then sending an email (or writing
+    to MongoDB) is a dual write: either step can fail on its own. With an outbox, the email or audit event is a row
+    written in the same transaction as the change, and a background worker delivers it afterwards with retries. A
+    rolled-back change sends nothing; a committed change cannot lose its side effect. It also takes SMTP latency
+    off the request path.
+50. **How do several instances share the outbox without delivering a message twice?** Each worker claims a batch with
+    one atomic `UPDATE` that sets a lease (`LockedUntilUtc` + its own `LockId`) only on rows that are still free, then
+    reads back the rows carrying its `LockId`. If a worker crashes, its lease expires and another instance retries.
+    Delivery is still at-least-once overall, so the MongoDB handler is idempotent (event id = `_id`).
+51. **What did you optimize, and how do you know it helped?** I measured first with BenchmarkDotNet over the real
+    HTTP pipeline, on SQLite and on local SQL Server + Redis + MongoDB. The biggest win was running the three Redis
+    revocation lookups concurrently: token validation went from 691 to 201 us on real Redis. JWKS/discovery are
+    pre-serialized with an ETag (about 15-35% faster per request, plus 304s for clients), and compiled EF queries plus
+    caching the validation configuration per key set took `/users/me` on SQL Server from 1.71 ms to 1.09 ms.
+    Login stayed at about 64 ms because PBKDF2 is meant to be slow.
+52. **Ever hit a bug caused by an optimization?** Yes: EF Core compiled queries. A static compiled query binds to the
+    provider it first ran on. My tests run SQLite and SQL Server in one process, so registration on SQL Server
+    returned 500, but only when the SQLite tests happened to run first. I keep one compiled query per provider now,
+    and the full suite runs both stores together every time.
+53. **How does a user sign out a lost phone?** `GET /api/v1/users/me/sessions` lists the sessions (one per
+    refresh-token family) with IP, user agent and last activity; `DELETE /api/v1/users/me/sessions/{id}` revokes that
+    family and puts its `sid` on the denylist, so even the phone's current access token stops working at once.
 
 **Auth concepts**
 
@@ -966,12 +1094,17 @@ Honest limitations (by design or not yet done):
 - **External login is tested with a fake provider step.** The redirect (PKCE + state) is tested against the real
   handlers, but no test talks to real Google/GitHub (that needs real client ids and a browser).
 - **Rate limits are per instance** (in-memory). See the scaling section.
-- **Emails are sent inline** in the request. Failures are logged and don't break the flow, but nothing retries them.
+- **Outbox delivery is at-least-once.** A MongoDB audit event is stored exactly once (idempotent insert), but an
+  email can, rarely, be sent twice if the process dies after the mail server accepted it and before the message was
+  marked processed. Messages that reach the attempt limit are parked as `Failed`; there is no admin endpoint to
+  list or replay them yet (they are visible in the `outbox_messages` table and in the error log).
+- **Admin audit reads are eventually consistent** with MongoDB configured: a new event appears after the outbox
+  worker copied it (normally milliseconds; longer while MongoDB is down).
 - **The compose stack has not been run end to end**; the local SQL Server and MongoDB used for development and the
   real-infrastructure tests are separate containers. CI builds the image.
-- **Audit events can be lost** if the process dies between the SQL commit and the MongoDB insert, or while MongoDB
-  is down (they are then only in the error log). A transactional outbox would close this gap.
-- **CI does not start SQL Server/MongoDB**, so the 7 real-infrastructure tests are skipped there.
+- **CI does not start SQL Server/MongoDB**, so the 8 real-infrastructure tests are skipped there.
+- **Benchmarks are local numbers** (one MacBook, TestServer in-process, local Docker containers), useful for
+  before/after comparisons, not as production capacity figures. No load test (k6) yet.
 - **No Docker `HEALTHCHECK` in the image.** The chiseled runtime image has no shell or curl to run one; the
   orchestrator (compose, Kubernetes, a load balancer) should probe `/health/live` and `/health/ready` instead.
 - **The step-up lockout can be triggered by someone holding a stolen access token**, locking the real user out
@@ -979,14 +1112,15 @@ Honest limitations (by design or not yet done):
 
 Future improvements:
 
-- Transactional outbox + background worker for emails and audit export; retries with Polly.
 - Azure Key Vault (or HSM) for signing keys and Data Protection keys; managed identity for secrets.
 - Argon2id password hashing behind the existing `IPasswordHasher` interface; check passwords against the
   HaveIBeenPwned k-anonymity API instead of a small built-in list.
 - WebAuthn / passkeys as a second factor or passwordless login.
 - Full OIDC provider (authorization endpoint, ID tokens, consent), e.g. by adopting OpenIddict.
-- A "devices / sessions" API so users can see and end their own sessions.
-- Distributed rate limiting (Redis) and per-tenant limits; CAPTCHA after repeated failures.
+- Admin endpoints to list and replay `Failed` outbox messages; outbox metrics on a dashboard.
+- Device names for sessions (parse the user agent) and a "new sign-in from a new device" email.
+- Distributed rate limiting (Redis, behind config, in-memory staying the default) and per-tenant limits; CAPTCHA
+  after repeated failures.
 - Testcontainers (SQL Server, MongoDB, Redis) in CI so the real-infrastructure tests also run there; load tests (k6).
 - Helm chart / Azure Container Apps deployment, blue-green releases.
 
@@ -1016,4 +1150,5 @@ work with it, written down so I can walk through it honestly:
 - **What I would not delegate:** choosing the security model, accepting a change I don't understand, or claiming
   a feature works without a test that proves it.
 
-The latest pass is documented in [`docs/IMPROVEMENTS_2026-12-25.md`](docs/IMPROVEMENTS_2026-12-25.md).
+Every pass is listed in [`docs/CHANGE_HISTORY.md`](docs/CHANGE_HISTORY.md); the latest one in detail is
+[`docs/IMPROVEMENTS_2026-12-27.md`](docs/IMPROVEMENTS_2026-12-27.md).
