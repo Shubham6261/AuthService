@@ -15,7 +15,7 @@ sudo ufw allow OpenSSH && sudo ufw allow 'Nginx Full' && sudo ufw enable
 
 ```bash
 # Docker Engine + compose plugin: https://docs.docker.com/engine/install/ubuntu/
-git clone <your-repo-url> ~/auth-microservice && cd ~/auth-microservice
+git clone https://github.com/Shubham6261/AuthService.git ~/AuthService && cd ~/AuthService
 cp .env.example .env && nano .env        # strong MSSQL_SA_PASSWORD, JWT_ISSUER=https://auth.shubhamserver.in, admin seed
 ./deploy/deploy.sh docker
 ```

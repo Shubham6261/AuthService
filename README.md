@@ -159,7 +159,7 @@ advisory GHSA-jhxf-6qff-p2jg (fixed in 10.0.16). Use runtime 10.0.16 or newer fo
 ## 4. Folder structure
 
 ```
-auth-microservice/
+AuthService/
 ├── AuthService.sln
 ├── global.json                 # .NET SDK 10.0.404, rollForward latestFeature
 ├── Directory.Build.props       # net10.0, nullable, warnings as errors, analyzers
