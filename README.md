@@ -6,15 +6,16 @@ so those services can check tokens on their own.
 
 Author: **Shubham Sharma**. License: MIT.
 
-> Status: code complete, **279 automated tests passing (179 unit + 100 integration, of which 8 run against a real
-> SQL Server 2025 and MongoDB), 94.0% line coverage, 81.8% branch coverage**, build has 0 warnings with
-> warnings-as-errors. Hot paths are benchmarked with BenchmarkDotNet (section 12). Runs locally with `./run-local.sh` on SQL Server + MongoDB. Not deployed yet; the `deploy/`
-> folder holds ready-to-use (but so far unused) scripts for an Ubuntu VM.
+> Status: code complete, **290 automated tests passing (179 unit + 111 integration, of which 11 run against a real
+> SQL Server 2025, MongoDB 8 and Redis 7, in CI too through Testcontainers), 94.6% line coverage, 82.2% branch
+> coverage**, build has 0 warnings with warnings-as-errors. Hot paths are benchmarked with BenchmarkDotNet and the
+> service is load-tested with k6 (section 12). Runs locally with `./run-local.sh` on SQL Server + MongoDB. Not
+> deployed yet; the `deploy/` folder holds ready-to-use (but so far unused) scripts for an Ubuntu VM and a Helm chart.
 
 **Polyglot persistence:** SQL Server is the source of truth for users, roles, refresh tokens, signing keys and the
 Data Protection key ring (relational, transactional, unique constraints). MongoDB stores the security audit trail
 (append-only, high volume, flexible details, automatic expiry with a TTL index). Redis (optional) holds the token
-denylist.
+denylist and, when `RateLimiting:Store=Redis`, the rate-limit counters shared by every instance.
 
 Every change pass is listed, newest first, with what changed, why, numbers and commits in
 [docs/CHANGE_HISTORY.md](docs/CHANGE_HISTORY.md).
@@ -62,7 +63,7 @@ Every change pass is listed, newest first, with what changed, why, numbers and c
 | 14 | OIDC discovery + JWKS | `/.well-known/openid-configuration` and `/.well-known/jwks.json` with `kid`; key rotation keeps old keys published; both documents are serialized once and served with a strong `ETag` (`If-None-Match` gives `304`) |
 | 15 | Introspection + userinfo | RFC 7662 `/oauth/introspect` (client-authenticated) and `/api/v1/users/me` |
 | 16 | Client credentials | `/oauth/token` with `client_credentials` and `refresh_token`; machine clients with hashed secrets; `password` grant deliberately refused |
-| 17 | Rate limiting | Built-in ASP.NET Core RateLimiter: global per IP + per-IP and per-email limits on login/register/forgot-password/token/MFA step-up; the email is read from the body with or without `Content-Length` (chunked), and bodies over 16 KB on these endpoints get 413 |
+| 17 | Rate limiting | Built-in ASP.NET Core RateLimiter: global per IP + per-IP and per-email limits on login/register/forgot-password/token/MFA step-up; the email is read from the body with or without `Content-Length` (chunked), and bodies over 16 KB on these endpoints get 413. Counters in memory (default) or **in Redis, shared by all instances** (row 27) |
 | 18 | Hardening | HTTPS redirection + HSTS, security headers, CORS from config, request size limits, ProblemDetails (RFC 7807) everywhere, FluentValidation |
 | 19 | Observability | Serilog JSON logs, correlation id, OpenTelemetry traces + metrics (OTLP optional), `/health/live` and `/health/ready` |
 | 20 | Audit log | Security events (login ok/failed, lockout, password/MFA changes, token reuse, session revoked, admin actions) in **MongoDB** (indexes + TTL retention), saved in the SQL transaction through the outbox and copied to MongoDB by the worker (idempotent, retried while MongoDB is down); admin query API reads them back. Falls back to a SQL table when MongoDB is not configured |
@@ -71,10 +72,13 @@ Every change pass is listed, newest first, with what changed, why, numbers and c
 | 23 | Configuration | Options pattern with validation **on startup** (bad config = app refuses to start) |
 | 24 | Sessions (devices) API | `GET /api/v1/users/me/sessions` lists each signed-in device (start, last activity, expiry, IP, user agent, `current`); `DELETE .../sessions/{id}` signs one out (refresh tokens revoked, its access tokens denylisted by `sid`); another user's id gives 404 |
 | 25 | Transactional outbox | Emails and MongoDB audit events are saved in the same EF Core transaction as the change; a hosted `BackgroundService` delivers them with leases (safe on several instances), Polly retries + timeout, exponential backoff and a dead-letter state; email payloads encrypted at rest |
-| 26 | Measured performance | BenchmarkDotNet suite over the real HTTP pipeline (`benchmarks/`); revocation lookups pipelined, validation parameters and JWKS cached per key set, EF Core compiled queries on the hot lookups (numbers in section 12) |
+| 26 | Measured performance | BenchmarkDotNet suite over the real HTTP pipeline (`benchmarks/`); revocation lookups pipelined, validation parameters and JWKS cached per key set, EF Core compiled queries on the hot lookups; **k6 load tests** (`loadtests/`) against the running service (numbers in section 12) |
+| 27 | Distributed rate limiting | `RateLimiting:Store=Redis`: one atomic Lua `INCR` + `PEXPIRE` per fixed window (Redis Cluster safe), the windows counted concurrently, `Retry-After` from the key's TTL; if Redis fails or is slow (250 ms) the same limits apply in memory and Redis is retried after 15 s; metric `auth.ratelimit.redis_fallbacks` |
+| 28 | Real-infrastructure tests in CI | Testcontainers starts SQL Server 2025, MongoDB 8 and Redis 7 in GitHub Actions; locally the tests use the servers already running (fast path) or skip themselves |
+| 29 | Kubernetes | Helm chart (`deploy/helm/authservice`): HPA on CPU, PodDisruptionBudget, startup/liveness/readiness probes, non-root read-only pod, secrets from an existing Secret |
 
 Also included: token revocation endpoint (RFC 7009, `/oauth/revoke`), Dockerfile (multi-stage, chiseled, non-root),
-docker-compose (API + SQL Server + MongoDB + Redis + MailHog), `run-local.sh` (start/stop/status/logs), nginx/systemd/deploy script for an Ubuntu VM, GitHub Actions CI.
+docker-compose (API + SQL Server + MongoDB + Redis + MailHog), `run-local.sh` (start/stop/status/logs), nginx/systemd/deploy script for an Ubuntu VM, Helm chart, k6 load tests, GitHub Actions CI.
 
 ---
 
@@ -94,11 +98,13 @@ flowchart LR
         APP["AuthService.Application<br/>Use-case services, DTOs,<br/>validators, interfaces"]
         DOM["AuthService.Domain<br/>Entities + rules<br/>(User, RefreshToken, ...)"]
         INF["AuthService.Infrastructure<br/>EF Core, repositories, JWT/keys,<br/>TOTP, hashing, email, cache"]
+        WRK["OutboxWorker<br/>(BackgroundService)"]
     end
 
     PG[(SQL Server<br/>users, roles, tokens, keys,<br/>DataProtection keys)]
     MG[(MongoDB<br/>audit / security events<br/>TTL retention)]
-    RD[(Redis<br/>jti / sid denylist,<br/>security stamps)]
+    RD[(Redis<br/>jti / sid denylist, security stamps,<br/>shared rate-limit counters)]
+    SMTP[SMTP server]
     IDP[Google / GitHub]
     OTEL[OTLP collector]
 
@@ -110,6 +116,11 @@ flowchart LR
     INF --> PG
     INF --> MG
     INF --> RD
+    API -->|rate-limit counters| RD
+    INF -->|outbox rows in the same transaction| PG
+    WRK -->|claim due rows| PG
+    WRK -->|emails| SMTP
+    WRK -->|audit events, idempotent| MG
     API -->|OAuth code + PKCE| IDP
     API -.->|traces, metrics| OTEL
 ```
@@ -123,7 +134,36 @@ MongoDB audit events from the `outbox_messages` table. Every instance may run it
 delivering the same message at the same time.
 
 **Stateless API:** no session state in memory. Everything that must be shared lives in SQL Server (users, refresh
-tokens, signing keys, Data Protection key ring), MongoDB (audit events) or Redis (revocation lists). Any instance can serve any request.
+tokens, signing keys, Data Protection key ring), MongoDB (audit events) or Redis (revocation lists, rate-limit
+counters). Any instance can serve any request.
+
+**Token lifecycle at a glance** (sections 8.1 and 8.2 show each step in detail):
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client app
+    participant A as AuthService
+    participant R as Redis
+    participant DB as SQL Server
+    participant O as Orders API (downstream)
+    C->>A: POST /api/v1/auth/login {email, password}
+    A->>R: rate-limit counters (global IP, login IP, login email), one pipelined batch
+    A->>DB: user by email, PBKDF2 verify, new refresh-token family, outbox row (audit)
+    A-->>C: access token (RS256 JWT, 15 min) + refresh token (opaque, 7 days)
+    O->>A: GET /.well-known/jwks.json (cached, ETag / 304)
+    C->>O: GET /orders, Authorization: Bearer <JWT>
+    O->>O: verify signature, iss, aud, exp with the public key (no call to AuthService)
+    O-->>C: 200
+    Note over C,A: 15 minutes later the access token expires
+    C->>A: POST /api/v1/auth/refresh {refreshToken}
+    A->>DB: consume the old token, issue the next one in the same family (rotation)
+    A-->>C: new access token + new refresh token
+    C->>A: GET /api/v1/users/me (Bearer)
+    A->>R: jti, sid and security stamp lookups, pipelined (revocation)
+    A->>DB: read the profile (no tracking)
+    A-->>C: 200 profile
+```
 
 ---
 
@@ -145,6 +185,9 @@ tokens, signing keys, Data Protection key ring), MongoDB (audit events) or Redis
 | Email | MailKit | 5.0.0 |
 | Resilience | Polly.Core (retry with jitter + timeout for outbox deliveries) | 8.6.5 |
 | Benchmarks | BenchmarkDotNet (in-process toolchain) | 0.15.8 |
+| Load tests | k6 (JavaScript scenarios: ramping VUs, constant arrival rate, thresholds) | 2.4.0 |
+| Real-infra tests in CI | Testcontainers for .NET (SQL Server, MongoDB, Redis modules) | 4.17.0 |
+| Kubernetes | Helm chart (apiVersion v2), linted with Helm | 4.3.3 |
 | Logging | Serilog.AspNetCore (compact JSON) | 10.0.0 |
 | Telemetry | OpenTelemetry (.NET) + OTLP exporter | 1.21.0 |
 | API docs | Microsoft.AspNetCore.OpenApi + Scalar | 10.0.16, 3.4.3 |
@@ -168,8 +211,10 @@ AuthService/
 ├── coverlet.runsettings        # coverage settings (excludes generated migrations)
 ├── run-local.sh                # start / stop / status / logs for local runs (SQL Server + MongoDB)
 ├── Dockerfile, .dockerignore, docker-compose.yml, .env.example
-├── .github/workflows/ci.yml    # restore, build, test + coverage, docker build
+├── .github/workflows/ci.yml    # restore, build, test + coverage (Testcontainers), helm lint, docker build
 ├── deploy/                     # nginx site, systemd unit, deploy.sh, env example, VM guide
+│   └── helm/authservice/       # Helm chart: Deployment, Service, ConfigMap, HPA, PDB, Ingress
+├── loadtests/                  # k6 scripts (smoke, read-heavy, login-refresh, rate-limit) + run-local.sh
 ├── docs/                       # CHANGE_HISTORY.md (index of every pass), IMPROVEMENTS_<date>.md, RESUME_SNIPPET.md
 ├── benchmarks/AuthService.Benchmarks/  # BenchmarkDotNet: hot paths over the real HTTP pipeline
 ├── src/
@@ -192,13 +237,14 @@ AuthService/
 │   └── AuthService.Api/
 │       ├── Program.cs               # pipeline
 │       ├── Endpoints/               # Auth, Mfa, Users, Admin, OAuth, WellKnown, ExternalAuth
-│       ├── Security/                # JwtBearer setup, rate limiting, security headers, policies
+│       ├── Security/                # JwtBearer setup, rate limiting (memory or Redis), security headers, policies
 │       ├── Observability/           # correlation id, health writer, Redis + MongoDB health checks
 │       └── Configuration/, Http/    # options, DI wiring, OpenAPI, ProblemDetails mapping, validation filter
 └── tests/
     ├── AuthService.UnitTests/        # 179 tests
-    └── AuthService.IntegrationTests/ # 100 tests: 92 on SQLite in-memory + 8 on real SQL Server/MongoDB
-        └── RealInfrastructure/      # Category=RealInfrastructure, skipped when the servers are not reachable
+    └── AuthService.IntegrationTests/ # 111 tests: 100 on SQLite in-memory + 11 on real SQL Server/MongoDB/Redis
+        └── RealInfrastructure/      # Category=RealInfrastructure: local servers, or Testcontainers when
+                                     # AUTHSERVICE_IT_CONTAINERS=true (CI); skipped when neither is available
 ```
 
 ---
@@ -285,7 +331,9 @@ Migrations are applied on start (`Database__MigrateOnStartup=true` in compose). 
 dotnet build                                   # 0 warnings expected (warnings are errors)
 dotnet test                                    # all tests (real-infrastructure ones skip themselves if the servers are down)
 dotnet test --filter Category!=RealInfrastructure   # only the fast, self-contained tests
-dotnet test --filter Category=RealInfrastructure    # only the SQL Server + MongoDB tests
+dotnet test --filter Category=RealInfrastructure    # only the SQL Server + MongoDB + Redis tests
+AUTHSERVICE_IT_CONTAINERS=true dotnet test          # same, on throw-away Testcontainers (needs only Docker; what CI does)
+loadtests/run-local.sh                              # k6 load tests against a local Release build (section 12)
 # New migration (design-time factory targets SQL Server; override with AUTHSERVICE_DESIGN_CONNECTION):
 dotnet ef migrations add <Name> -p src/AuthService.Infrastructure -s src/AuthService.Infrastructure -o Persistence/Migrations
 ```
@@ -339,6 +387,10 @@ In environment variables use `__` for nesting, e.g. `Jwt__Issuer`. Secrets go in
 | `Security__EnableApiDocs` | `false` | Expose OpenAPI + Scalar outside Development |
 | `Security__KnownProxies__0..n` | none | Proxy IPs/CIDRs whose `X-Forwarded-*` headers are trusted |
 | `RateLimiting__Enabled` | `true` | |
+| `RateLimiting__Store` | `Memory` | `Memory` = per instance; `Redis` = counters shared by every instance (needs `ConnectionStrings__Redis`, else the app refuses to start) |
+| `RateLimiting__RedisKeyPrefix` | `authservice:rl:` | Prefix of the counter keys |
+| `RateLimiting__RedisTimeoutMilliseconds` | `250` | A slower Redis answer counts as a failure: the request uses the in-memory limits |
+| `RateLimiting__RedisRetryAfterFailureSeconds` | `15` | After a failure, in-memory limits for this long before Redis is tried again |
 | `RateLimiting__GlobalPerIpPerMinute` | `600` | Whole API, per IP |
 | `RateLimiting__{Login,Register,ForgotPassword,Token}__{PerIpPermitLimit,PerEmailPermitLimit,WindowSeconds}` | see appsettings | Per-endpoint limits |
 | `ExternalAuth__Google__ClientId/ClientSecret` | (empty) | Google is enabled only when both are set |
@@ -609,6 +661,62 @@ sequenceDiagram
     W->>M: deliver it
 ```
 
+### 8.6 Transactional outbox (emails and MongoDB audit events)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Request (e.g. register)
+    participant DB as SQL Server
+    participant S as OutboxSignal
+    participant W as OutboxWorker (each instance)
+    participant H as Handler (SMTP / MongoDB)
+    A->>DB: one SaveChanges: the user row + outbox_messages rows (email encrypted, audit event)
+    A->>S: after the commit: wake the worker
+    A-->>A: 202 to the client (nothing sent inline)
+    W->>DB: SELECT due Pending rows (index on Status, NextAttemptAtUtc)
+    W->>DB: UPDATE ... SET LockedUntilUtc, LockId WHERE still free (atomic claim, a lease)
+    W->>DB: read back the rows with my LockId
+    loop each claimed message
+        W->>H: deliver (Polly: 2 quick retries + timeout)
+        alt delivered
+            W->>DB: Processed, payload cleared
+        else failed
+            W->>DB: Attempts+1, error, NextAttemptAtUtc = now + 30 s x 2^n (max 1 h)
+        end
+    end
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: saved with the business change
+    Pending --> Leased: claimed by a worker (LockedUntilUtc)
+    Leased --> Processed: delivered
+    Leased --> Pending: failed, retry later (backoff)
+    Leased --> Pending: worker died, lease ran out
+    Leased --> Failed: 8th failed attempt (dead letter, kept)
+    Processed --> [*]: purged after 7 days
+```
+
+### 8.7 Rate limiting with Redis and the in-memory fallback
+
+```mermaid
+flowchart TD
+    REQ[Request] --> PEEK[Email peek middleware<br/>login / register / forgot-password / token]
+    PEEK --> STORE{RateLimiting:Store}
+    STORE -->|Memory| MEM[In-memory fixed windows<br/>per instance]
+    STORE -->|Redis| COOL{Redis failed in the<br/>last 15 s?}
+    COOL -->|yes| MEM
+    COOL -->|no| LUA["Per window, concurrently:<br/>Lua INCR + PEXPIRE on first hit,<br/>returns count + PTTL"]
+    LUA -->|answer within 250 ms| CMP{any count over<br/>its limit?}
+    LUA -->|error or timeout| MARK[remember the failure,<br/>log + metric] --> MEM
+    MEM --> CMP2{allowed?}
+    CMP -->|no| R429[429 + Retry-After<br/>= longest TTL left]
+    CMP -->|yes| NEXT[Authentication -> endpoint]
+    CMP2 -->|no| R429
+    CMP2 -->|yes| NEXT
+```
+
 ---
 
 ## 9. Design decisions and trade-offs
@@ -736,6 +844,23 @@ reads at most 16 KB + 1 byte whether or not the request has a `Content-Length` (
 anything larger is refused with 413. The first version only peeked when `Content-Length` was present and small, so
 a chunked or padded request silently skipped the per-email limit; the tests now reproduce both cases.
 
+**Distributed rate limiting, but never "no limit".** In-memory limits multiply by the number of instances. With
+`RateLimiting:Store=Redis` every window is a Redis counter: a Lua script does `INCR` and, on the first hit,
+`PEXPIRE`, then returns the count and `PTTL`, so the check is atomic across instances and no counter can live without
+an expiry. Each window is its own script call (one key per script keeps it Redis Cluster safe); the two or three
+windows of a request are sent concurrently, so they are pipelined on the shared multiplexer. The limiter never
+counts in the synchronous `AttemptAcquire` path (it cannot do network I/O there without blocking a thread), so the
+middleware always takes the async path and a hit is counted exactly once. If Redis throws or does not answer within
+250 ms, the request is checked against the same limits **in memory** (fail-safe, not fail-open), and Redis is
+skipped for 15 s so an outage does not add a timeout to every request. Trade-off: a fixed window allows a burst of
+up to 2x the limit across a window boundary; a sliding log would be exact but costs a sorted set per key.
+
+**Real infrastructure in CI with Testcontainers.** The SQL Server / MongoDB / Redis tests used to skip themselves in
+CI. Now `AUTHSERVICE_IT_CONTAINERS=true` starts the three containers once per test run (in parallel, on first use,
+random SA password per run) and Ryuk removes them afterwards. Locally the same tests use the servers that are already
+running, which is faster than starting containers. CI pre-pulls the images in the background while it restores and
+builds; the test job went from 58 s to 76 s for 11 extra end-to-end tests that now really run.
+
 **Minimal APIs + services instead of MediatR.** The use cases are straightforward; a plain service per area keeps
 the code easy to read and debug. MediatR/CQRS can be introduced if cross-cutting pipelines grow.
 
@@ -776,9 +901,10 @@ protected by `state`, `SameSite=Lax`, `HttpOnly` and `Secure`.
 - **Caching:** Redis holds only small, self-expiring revocation entries. Use Redis persistence (AOF, enabled in
   compose) or a managed Redis so a restart does not forget revocations.
 - **Migrations:** run as a deploy step, or enable `MigrateOnStartup` on one instance; EF Core takes a migration lock.
-- **Rate limiting caveat:** the built-in RateLimiter is per instance. With N instances the effective limit is about
-  N times higher. The global backstop is the database-backed lockout; nginx also has `limit_req`. For strict global
-  limits use a Redis-backed limiter or an API gateway.
+- **Rate limiting across instances:** with the default in-memory store the effective limit is about N times higher
+  with N instances. Set `RateLimiting:Store=Redis` (the Helm chart and compose do) and the counters are shared: one
+  pipelined Redis round trip per request (measured with k6 below: about +1.4 ms mean on a cached endpoint under
+  load). If Redis is down the in-memory limits still apply, and the database-backed lockout remains the backstop.
 - **Password hashing is CPU-bound** (by design). Scale out CPU or lower nothing: it is the main cost of `/login`.
 - **Revocation checks cost one Redis round trip, not three:** the jti, sid and security-stamp lookups are started
   together and pipelined on the shared multiplexer (measured: 691 -> 201 us per token validation on local Redis).
@@ -799,18 +925,18 @@ dotnet test --collect:"XPlat Code Coverage" --settings coverlet.runsettings --re
 dotnet reportgenerator -reports:"TestResults/**/coverage.cobertura.xml" -targetdir:coverage-report -reporttypes:"Html;TextSummary"
 ```
 
-Latest run (27 Dec 2026; .NET SDK 10.0.405, runtime 10.0.16, macOS arm64, SQL Server 2025 + MongoDB running locally):
+Latest run (28 Dec 2026; .NET SDK 10.0.405, runtime 10.0.16, macOS arm64, SQL Server 2025 + MongoDB + Redis 7
+running locally; the same 290 tests also pass in GitHub Actions on Testcontainers, 0 skipped):
 
 | Suite | Tests | Result |
 |---|---|---|
 | Unit (SQLite in-memory) | 179 | all passed |
-| Integration, fast (TestServer + SQLite in-memory) | 92 | all passed |
-| Integration, real infrastructure (TestServer + SQL Server 2025 + MongoDB) | 8 | all passed |
-| **Total** | **279** | **0 failed, 0 skipped** |
+| Integration, fast (TestServer + SQLite in-memory; Redis limiter with a fake store) | 100 | all passed |
+| Integration, real infrastructure (TestServer + SQL Server 2025 + MongoDB + Redis) | 11 | all passed |
+| **Total** | **290** | **0 failed, 0 skipped** |
 
 Coverage (coverlet, merged with ReportGenerator, generated EF migrations excluded):
-**94.0% line, 81.8% branch, 96.0% method.** Per assembly (line): Domain 98.0%, Application 93.6%,
-Api 93.2%, Infrastructure 93.7%.
+**94.6% line, 82.2% branch, 96.1% method.**
 
 **Strategy**
 
@@ -825,7 +951,10 @@ Api 93.2%, Infrastructure 93.7%.
 - *Integration tests* boot the real API with `WebApplicationFactory` (TestServer) on in-memory SQLite: full
   register → verify → login → refresh → reuse → logout flow, logout-all, change/forgot/reset password, MFA enroll +
   login + recovery codes, RBAC (401/403/200), admin lock/unlock/roles/audit, key rotation + JWKS, lockout, rate
-  limiting (429 + `Retry-After`, per-email limit on chunked requests, 413 for oversized bodies), MFA step-up lockout (403), discovery + verifying our JWT with only the JWKS (like a downstream service),
+  limiting (429 + `Retry-After`, per-email limit on chunked requests, 413 for oversized bodies; the Redis limiter
+  with a fake store: keys and windows, `Retry-After` from the TTL, sync path never counts, fallback to memory on a
+  Redis error or a timeout and the 15 s retry delay, startup refused without a Redis connection string, the API
+  still limiting with Redis unreachable), MFA step-up lockout (403), discovery + verifying our JWT with only the JWKS (like a downstream service),
   introspection, client credentials, revocation, external login (challenge redirect contains PKCE + state; the
   provider step is replaced by a fake handler), health, security headers, CORS, correlation id, OpenAPI, the
   sessions API (list, flag current, sign out a device, 404 for others), JWKS/discovery ETag + 304 (and a new ETag
@@ -840,10 +969,16 @@ Api 93.2%, Infrastructure 93.7%.
   endpoint reads and filters them; the MongoDB indexes and the TTL value; `/health/ready` with both checks; SQL
   Server unique-index errors (2601/2627) mapped to `UniqueConstraintException`; and 8 concurrent registrations of the
   same email creating exactly one user. Since 27 Dec also: delivering the same audit event twice stores one
-  MongoDB document (idempotent outbox handler).
-- **They skip themselves** (custom `[RealInfrastructureFact]`) when a server is not reachable or no SQL password is
-  available, so `dotnet test` stays green anywhere. Settings: `AUTHSERVICE_IT_SQL_PASSWORD` (or the API's
-  user-secret `Database:Password`), optional `AUTHSERVICE_IT_SQL` and `AUTHSERVICE_IT_MONGO`.
+  MongoDB document (idempotent outbox handler). Since 28 Dec they run with Redis too (cache, denylist and the Redis
+  rate limiter), plus three Redis tests: **two API instances share one per-email limit** (2 attempts on A + 1 on B,
+  then both get 429), every counter key has a TTL, and 50 concurrent increments of the Lua counter give exactly
+  1..50 without restarting the window.
+- **Two ways to run them.** Local fast path: the servers already running on the machine; the tests skip themselves
+  (custom `[RealInfrastructureFact]` / `[RealRedisFact]`) when one is not reachable or no SQL password is available,
+  so `dotnet test` stays green anywhere. Settings: `AUTHSERVICE_IT_SQL_PASSWORD` (or the API's user-secret
+  `Database:Password`), optional `AUTHSERVICE_IT_SQL`, `AUTHSERVICE_IT_MONGO`, `AUTHSERVICE_IT_REDIS`. CI path:
+  `AUTHSERVICE_IT_CONTAINERS=true` starts SQL Server 2025, MongoDB 8 and Redis 7 with **Testcontainers** (once per
+  run, in parallel); nothing is skipped and a Docker problem fails the run instead of hiding the tests.
 
 **Benchmarks** (`benchmarks/AuthService.Benchmarks`, BenchmarkDotNet 0.15.8, in-process toolchain, 3 warm-up + 10
 measured iterations; Release build, Apple Silicon Mac, .NET 10.0.16). Each benchmark drives the real HTTP pipeline
@@ -873,6 +1008,43 @@ one pipelined batch). Login is PBKDF2-bound by design; on the real stack it got 
 MongoDB audit insert left the request (the outbox worker does it), while allocations went up because the audit
 event is now serialized into an outbox row. These are local before/after numbers, not production capacity figures.
 
+**Load tests (k6)** in [`loadtests/`](loadtests/). `loadtests/run-local.sh` builds Release, starts the API on
+`http://localhost:5090` against the local SQL Server 2025, MongoDB and Redis 7 (Docker) in separate load-test
+databases, seeds a load-test admin, runs the scripts and stops the API. Rate limiting is off for the throughput runs
+(`RATE_LIMITING=true` turns it on).
+
+```bash
+K6=/path/to/k6 loadtests/run-local.sh                       # smoke + read-heavy + login-refresh
+RATE=60 loadtests/run-local.sh login-refresh.js             # sign-ins per second to offer
+RATE_LIMITING=true loadtests/run-local.sh rate-limit.js     # 401 x10 then 429 with Retry-After
+```
+
+| Script | What it does | Thresholds |
+|---|---|---|
+| `smoke.js` | 1 user, 15 s: health, discovery, JWKS, login, `/users/me`, refresh | every check passes, 0 errors |
+| `read-heavy.js` | ramp to 50 users, no think time: `GET /users/me` (Bearer) + JWKS | p95 `/users/me` < 200 ms, JWKS < 100 ms, errors < 1% |
+| `login-refresh.js` | constant arrival rate (RATE/s, 45 s): login, `/users/me`, refresh | p95 login < 500 ms, refresh < 200 ms, errors < 1% |
+| `rate-limit.js` | 15 wrong-password logins for one email | first 10 get 401, the rest 429 with `Retry-After` |
+
+Measured on 28 Dec 2026 (k6 v2.4.0, Release build, API, databases and k6 on the same Apple M5 laptop with 10 cores,
+so k6 competes with the API for CPU; one instance; local numbers, not production capacity):
+
+| Run | Throughput | Latency | Errors |
+|---|---|---|---|
+| read-heavy, 50 users, rate limiting off | **8,997 req/s** | `/users/me` p95 **14.6 ms** (avg 9.2); JWKS p95 0.81 ms | 0% |
+| read-heavy, rate limiting on, in-memory store | 8,265 req/s | `/users/me` p95 16.1 ms; JWKS p95 0.85 ms | 0% |
+| read-heavy, rate limiting on, **Redis store** | 7,400 req/s | `/users/me` p95 15.3 ms; JWKS p95 3.4 ms (avg 1.74 vs 0.36) | 0% |
+| login-refresh at 20 sign-ins/s | 20 it/s, 60 req/s | login p95 **77.9 ms** (avg 71.8); refresh p95 6.3 ms | 0% |
+| login-refresh at 60 sign-ins/s | 59.8 it/s (3 dropped) | login p95 119.8 ms; refresh p95 18.3 ms | 0% |
+| login-refresh at 100 sign-ins/s | 76.5 it/s, 1,011 dropped | login p95 2.87 s: **saturated**, thresholds failed | 0% |
+| rate-limit (Redis store) | - | 401 x10, then 429 x5 with `Retry-After`; counters seen in Redis | - |
+
+Reading them: one instance on this laptop sustains about 60 sign-ins per second (PBKDF2 at 210,000 iterations is about
+70 ms of one core each, on purpose) and saturates between 60 and 100/s, where requests queue but none fail. Reads are
+cheap: about 9,000 req/s at a p95 of 15 ms. The Redis rate limiter costs one pipelined round trip, visible on the
+sub-millisecond JWKS call (+1.4 ms mean) and in throughput (-10% against the in-memory store in this run). Login
+capacity therefore scales with CPU cores and instances, which is what the Helm chart's CPU-based autoscaler follows.
+
 ---
 
 ## 13. Deployment (Azure Ubuntu VM + nginx + TLS)
@@ -890,6 +1062,35 @@ Nothing has been deployed yet; no Azure resources are created by this repo.
 Production checklist: real SMTP, `Security__KnownProxies__0=127.0.0.1` (behind nginx), strong SQL Server password (`Database__Password`),
 `Seed__AdminPassword` removed after first start, Redis persistence, backups of SQL Server (contains the encrypted
 keys and the Data Protection key ring, so treat backups as secrets).
+
+### Kubernetes with Helm
+
+[`deploy/helm/authservice`](deploy/helm/authservice) is a Helm chart (lints clean with `helm lint --strict`; CI lints it
+on every push; not installed on any cluster yet). What it sets up:
+
+- **Deployment**: 2+ replicas, rolling update with `maxUnavailable: 0`, startup/liveness probes on `/health/live` and a
+  readiness probe on `/health/ready` (SQL Server, MongoDB, Redis), replicas spread over nodes.
+- **Pod security**: non-root (UID 1654, the `app` user of the chiseled image), read-only root file system with an
+  `emptyDir` for `/tmp`, no privilege escalation, all capabilities dropped, `RuntimeDefault` seccomp, no service
+  account token mounted.
+- **HorizontalPodAutoscaler** on CPU (login is CPU-bound, see the k6 numbers) and a **PodDisruptionBudget**.
+- **Configuration**: plain settings in a ConfigMap (with a checksum annotation, so pods roll when it changes), secrets
+  only from an existing Kubernetes Secret named in `existingSecret` (create it yourself or with External Secrets).
+  `RateLimiting__Store=Redis` by default, since there is more than one replica. Optional Ingress (TLS at the ingress).
+
+```bash
+kubectl create secret generic authservice-secrets \
+  --from-literal=ConnectionStrings__Database='Server=...;Database=AuthService;User Id=...;Encrypt=True' \
+  --from-literal=Database__Password='...' \
+  --from-literal=ConnectionStrings__Redis='redis:6379,abortConnect=false' \
+  --from-literal=Mongo__ConnectionString='mongodb://...'
+helm upgrade --install auth deploy/helm/authservice \
+  --set image.repository=<registry>/auth-service --set image.tag=<git sha> \
+  --set existingSecret=authservice-secrets --set config.Jwt__Issuer=https://auth.example.com
+```
+
+Migrations: `Database__MigrateOnStartup` is `false` in the chart; run them as a release step (for example a Job or
+`dotnet ef database update` from CI) so pods do not race at start-up.
 
 ---
 
@@ -952,10 +1153,12 @@ keys and the Data Protection key ring, so treat backups as secrets).
 17. **How do tests run without Docker?** The fast suites use SQLite in-memory (shared-cache, kept alive by an open
     connection), an in-memory `IDistributedCache`, `WebApplicationFactory` for the HTTP pipeline, a capturing email
     sender, and a fake handler in place of the Google/GitHub cookie step. A separate category runs the same API on
-    real SQL Server and MongoDB and skips itself when they are not running.
+    real SQL Server, MongoDB and Redis: locally it skips itself when they are not running; CI starts them with
+    Testcontainers.
 18. **What would break first under load, and how would you scale it?** `/login` CPU (PBKDF2 is slow on purpose),
     then the database. Scale instances horizontally (stateless), use Azure SQL / SQL Server with read replicas for admin
-    queries, a MongoDB replica set (or Atlas) for the audit trail, Redis for revocation, and move rate limiting to the gateway for global limits.
+    queries, a MongoDB replica set (or Atlas) for the audit trail, Redis for revocation and the shared rate-limit counters
+    (`RateLimiting:Store=Redis`). The k6 numbers in section 12 show the login ceiling per instance.
 19. **How do you do observability?** Serilog JSON logs with a correlation id on every line, OpenTelemetry traces and
     metrics (custom counters: logins, lockouts, tokens issued, refresh reuse) exported over OTLP, liveness/readiness
     health checks, and a MongoDB audit trail for security events.
@@ -997,8 +1200,9 @@ keys and the Data Protection key ring, so treat backups as secrets).
     transient errors.
 45. **How do you test against real databases without making the test suite fragile?** A separate test category
     (`Category=RealInfrastructure`) uses throw-away databases per run and drops them afterwards. A custom `[Fact]`
-    attribute checks that the servers are reachable and skips the tests with a clear reason if they are not, so CI
-    and laptops without the servers still get a green, fast run. The next step would be Testcontainers in CI.
+    attribute checks that the servers are reachable and skips the tests with a clear reason if they are not, so
+    laptops without the servers still get a green, fast run. In CI, `AUTHSERVICE_IT_CONTAINERS=true` starts SQL
+    Server, MongoDB and Redis with Testcontainers, so nothing is skipped there.
 
 **Hardening (25 Dec 2026)**
 
@@ -1034,6 +1238,23 @@ keys and the Data Protection key ring, so treat backups as secrets).
 53. **How does a user sign out a lost phone?** `GET /api/v1/users/me/sessions` lists the sessions (one per
     refresh-token family) with IP, user agent and last activity; `DELETE /api/v1/users/me/sessions/{id}` revokes that
     family and puts its `sid` on the denylist, so even the phone's current access token stops working at once.
+54. **Your rate limiter is in memory. What happens with 5 instances?** Each instance counts on its own, so an attacker
+    gets about 5x the limit. With `RateLimiting:Store=Redis` the counters are shared: a Lua script per window does
+    `INCR` and sets the expiry on the first hit, atomically, and returns the count and the TTL (that becomes
+    `Retry-After`). A test runs two API instances against one Redis and shows the per-email limit holding across
+    both.
+55. **And if Redis goes down?** The limiter must not become "no limit" or turn every request into a 5-second
+    timeout. Any Redis error or an answer slower than 250 ms sends that request to the same limits in memory, and
+    Redis is skipped for 15 s before it is tried again. There is a metric for it. Per instance is weaker than global,
+    but much better than nothing, and the account lockout in the database still holds.
+56. **How do you run real-database tests in CI?** Testcontainers. One environment variable switches the
+    real-infrastructure tests from "use the local servers" to "start SQL Server, MongoDB and Redis containers"
+    (once per run, in parallel). CI pre-pulls the images while it builds; the test job takes about 18 s longer and
+    11 end-to-end tests that used to be skipped now run on every push.
+57. **How much load can one instance take?** I measured it with k6 on my laptop: about 9,000 req/s for token-checked
+    reads at a p95 of 15 ms, and about 60 sign-ins per second before login latency climbs, because each login is
+    about 70 ms of PBKDF2 on one core. So login capacity is CPU: scale out on CPU, which is what the Helm chart's
+    autoscaler does. Those are local numbers with k6 on the same machine, not a production figure.
 
 **Auth concepts**
 
@@ -1093,7 +1314,8 @@ Honest limitations (by design or not yet done):
   identity providers.
 - **External login is tested with a fake provider step.** The redirect (PKCE + state) is tested against the real
   handlers, but no test talks to real Google/GitHub (that needs real client ids and a browser).
-- **Rate limits are per instance** (in-memory). See the scaling section.
+- **Rate limits are per instance by default** (in-memory). `RateLimiting:Store=Redis` shares them; while Redis is
+  down they fall back to per instance. Fixed windows allow a burst of up to 2x the limit across a window boundary.
 - **Outbox delivery is at-least-once.** A MongoDB audit event is stored exactly once (idempotent insert), but an
   email can, rarely, be sent twice if the process dies after the mail server accepted it and before the message was
   marked processed. Messages that reach the attempt limit are parked as `Failed`; there is no admin endpoint to
@@ -1102,9 +1324,10 @@ Honest limitations (by design or not yet done):
   worker copied it (normally milliseconds; longer while MongoDB is down).
 - **The compose stack has not been run end to end**; the local SQL Server and MongoDB used for development and the
   real-infrastructure tests are separate containers. CI builds the image.
-- **CI does not start SQL Server/MongoDB**, so the 8 real-infrastructure tests are skipped there.
-- **Benchmarks are local numbers** (one MacBook, TestServer in-process, local Docker containers), useful for
-  before/after comparisons, not as production capacity figures. No load test (k6) yet.
+- **Benchmarks and load tests are local numbers** (one laptop, k6 on the same machine as the API, local Docker
+  containers), useful for comparisons, not as production capacity figures. k6 is not run in CI.
+- **The Helm chart has not been installed on a cluster yet**; it is linted (`helm lint --strict`) and its rendered
+  manifests were reviewed, nothing more.
 - **No Docker `HEALTHCHECK` in the image.** The chiseled runtime image has no shell or curl to run one; the
   orchestrator (compose, Kubernetes, a load balancer) should probe `/health/live` and `/health/ready` instead.
 - **The step-up lockout can be triggered by someone holding a stolen access token**, locking the real user out
@@ -1119,10 +1342,9 @@ Future improvements:
 - Full OIDC provider (authorization endpoint, ID tokens, consent), e.g. by adopting OpenIddict.
 - Admin endpoints to list and replay `Failed` outbox messages; outbox metrics on a dashboard.
 - Device names for sessions (parse the user agent) and a "new sign-in from a new device" email.
-- Distributed rate limiting (Redis, behind config, in-memory staying the default) and per-tenant limits; CAPTCHA
-  after repeated failures.
-- Testcontainers (SQL Server, MongoDB, Redis) in CI so the real-infrastructure tests also run there; load tests (k6).
-- Helm chart / Azure Container Apps deployment, blue-green releases.
+- Per-tenant rate limits and a sliding-window variant; CAPTCHA after repeated failures.
+- A k6 run in CI against the compose stack (smoke on every push, load nightly); a migration Job in the Helm chart.
+- Install the Helm chart on a real cluster (AKS) or Azure Container Apps; blue-green releases.
 
 ---
 
