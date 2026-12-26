@@ -47,19 +47,35 @@ public sealed class ConfigureJwtBearer(
     }
 }
 
-/// <summary>Feeds the JwtBearer handler with keys from the database-backed key store.</summary>
+/// <summary>
+/// Feeds the JwtBearer handler with keys from the database-backed key store. JwtBearer asks for the configuration
+/// on every authenticated request, so the configuration object is built once per key snapshot and reused until the
+/// key store hands out a different key list (cache expiry or rotation).
+/// </summary>
 public sealed class SigningKeyConfigurationManager(SigningKeyStore keys, string issuer) : IConfigurationManager<OpenIdConnectConfiguration>
 {
+    private volatile CachedConfiguration? _cached;
+
     public async Task<OpenIdConnectConfiguration> GetConfigurationAsync(CancellationToken cancel)
     {
+        var signingKeys = await keys.GetValidationKeysAsync(cancel);
+        var cached = _cached;
+        if (cached is not null && ReferenceEquals(cached.Keys, signingKeys))
+        {
+            return cached.Configuration;
+        }
+
         var configuration = new OpenIdConnectConfiguration { Issuer = issuer };
-        foreach (var key in await keys.GetValidationKeysAsync(cancel))
+        foreach (var key in signingKeys)
         {
             configuration.SigningKeys.Add(key);
         }
 
+        _cached = new CachedConfiguration(signingKeys, configuration);
         return configuration;
     }
+
+    private sealed record CachedConfiguration(IReadOnlyList<Microsoft.IdentityModel.Tokens.SecurityKey> Keys, OpenIdConnectConfiguration Configuration);
 
     /// <summary>Called by JwtBearer when a token has an unknown kid (e.g. right after a rotation on another instance).</summary>
     public void RequestRefresh() => keys.RequestRefresh();

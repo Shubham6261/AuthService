@@ -19,6 +19,7 @@ public sealed class JwtTokenService(
 {
     private static readonly JsonWebTokenHandler Handler = new() { MapInboundClaims = false };
     private readonly JwtOptions _options = options.Value;
+    private volatile ValidationCache? _validation;
 
     public Task<IssuedAccessToken> IssueForUserAsync(User user, string authMethod, Guid sessionId, CancellationToken ct)
     {
@@ -62,10 +63,7 @@ public sealed class JwtTokenService(
 
     public async Task<ClaimsPrincipal?> ValidateAsync(string token, CancellationToken ct)
     {
-        var parameters = JwtValidation.CreateParameters(_options, time);
-        parameters.IssuerSigningKeys = await keys.GetValidationKeysAsync(ct);
-
-        var result = await Handler.ValidateTokenAsync(token, parameters);
+        var result = await Handler.ValidateTokenAsync(token, await GetParametersAsync(ct));
         if (!result.IsValid)
         {
             return null;
@@ -74,6 +72,28 @@ public sealed class JwtTokenService(
         var principal = new ClaimsPrincipal(result.ClaimsIdentity);
         return await revocationChecker.IsRevokedAsync(principal, ct) ? null : principal;
     }
+
+    /// <summary>
+    /// The validation parameters are built once per key snapshot instead of once per call. The key store returns the
+    /// same list instance until the keys change (cache expiry or rotation), so a reference check is enough to know
+    /// when to rebuild. The parameters are never changed after they are published, so sharing them is thread-safe.
+    /// </summary>
+    private async Task<TokenValidationParameters> GetParametersAsync(CancellationToken ct)
+    {
+        var signingKeys = await keys.GetValidationKeysAsync(ct);
+        var cached = _validation;
+        if (cached is not null && ReferenceEquals(cached.Keys, signingKeys))
+        {
+            return cached.Parameters;
+        }
+
+        var parameters = JwtValidation.CreateParameters(_options, time);
+        parameters.IssuerSigningKeys = signingKeys;
+        _validation = new ValidationCache(signingKeys, parameters);
+        return parameters;
+    }
+
+    private sealed record ValidationCache(IReadOnlyList<SecurityKey> Keys, TokenValidationParameters Parameters);
 
     private async Task<IssuedAccessToken> CreateAsync(Dictionary<string, object> claims, CancellationToken ct)
     {
@@ -132,37 +152,42 @@ public static class JwtValidation
 /// Checks the shared revocation store for a validated token. A token is rejected when:
 /// its jti was denylisted (logout), its session (sid) was revoked (logout / refresh reuse), or the user's security
 /// stamp changed after it was issued (password change/reset, logout-all, admin lock, role removal).
+/// The three lookups are independent, so they are started together: with Redis the commands are pipelined on the
+/// shared multiplexer and cost about one network round trip instead of three in a row.
 /// </summary>
 public sealed class AccessTokenRevocationChecker(ITokenRevocationStore store)
 {
+    private static readonly Task<bool> NotRevoked = Task.FromResult(false);
+    private static readonly Task<string?> NoStamp = Task.FromResult<string?>(null);
+
     public async Task<bool> IsRevokedAsync(ClaimsPrincipal principal, CancellationToken ct)
     {
         var jti = principal.FindFirst(AuthClaims.JwtId)?.Value;
-        if (string.IsNullOrEmpty(jti) || await store.IsAccessTokenRevokedAsync(jti, ct))
+        if (string.IsNullOrEmpty(jti))
         {
             return true;
         }
 
+        var jtiRevoked = store.IsAccessTokenRevokedAsync(jti, ct);
         if (principal.FindFirst(AuthClaims.TokenUse)?.Value != "user")
         {
-            return false;
+            return await jtiRevoked;
         }
 
-        if (Guid.TryParse(principal.FindFirst(AuthClaims.SessionId)?.Value, out var sid) && await store.IsSessionRevokedAsync(sid, ct))
+        var sessionRevoked = Guid.TryParse(principal.FindFirst(AuthClaims.SessionId)?.Value, out var sid)
+            ? store.IsSessionRevokedAsync(sid, ct)
+            : NotRevoked;
+        var currentStamp = Guid.TryParse(principal.FindFirst(AuthClaims.Subject)?.Value, out var userId)
+            ? store.GetSecurityStampAsync(userId, ct)
+            : NoStamp;
+
+        await Task.WhenAll(jtiRevoked, sessionRevoked, currentStamp);
+        if (jtiRevoked.Result || sessionRevoked.Result)
         {
             return true;
         }
 
-        if (Guid.TryParse(principal.FindFirst(AuthClaims.Subject)?.Value, out var userId))
-        {
-            var currentStamp = await store.GetSecurityStampAsync(userId, ct);
-            var tokenStamp = principal.FindFirst(AuthClaims.SecurityStamp)?.Value;
-            if (currentStamp is not null && !string.Equals(currentStamp, tokenStamp, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        return false;
+        var tokenStamp = principal.FindFirst(AuthClaims.SecurityStamp)?.Value;
+        return currentStamp.Result is { } stamp && !string.Equals(stamp, tokenStamp, StringComparison.Ordinal);
     }
 }

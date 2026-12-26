@@ -12,17 +12,29 @@ namespace AuthService.Infrastructure.Persistence;
 
 internal sealed class UserRepository(AuthDbContext db) : IUserRepository
 {
-    private IQueryable<User> WithRoles => db.Users
-        .Include(u => u.Roles).ThenInclude(ur => ur.Role).ThenInclude(r => r!.Permissions);
+    // Compiled queries for the lookups on every login / refresh / profile call: EF Core skips the LINQ-expression
+    // compile and query-cache lookup on each call. Same SQL as the uncompiled version.
+    private static readonly CompiledQuery<Func<AuthDbContext, Guid, CancellationToken, Task<User?>>> ById = new(() =>
+        EF.CompileAsyncQuery((AuthDbContext ctx, Guid id, CancellationToken _) => ctx.Users
+            .Include(u => u.Roles).ThenInclude(ur => ur.Role).ThenInclude(r => r!.Permissions)
+            .FirstOrDefault(u => u.Id == id)));
 
-    public Task<User?> FindByIdAsync(Guid id, CancellationToken ct) =>
-        WithRoles.FirstOrDefaultAsync(u => u.Id == id, ct);
+    private static readonly CompiledQuery<Func<AuthDbContext, Guid, CancellationToken, Task<User?>>> ByIdReadOnly = new(() =>
+        EF.CompileAsyncQuery((AuthDbContext ctx, Guid id, CancellationToken _) => ctx.Users.AsNoTracking()
+            .Include(u => u.Roles).ThenInclude(ur => ur.Role).ThenInclude(r => r!.Permissions)
+            .FirstOrDefault(u => u.Id == id)));
 
-    public Task<User?> FindByEmailAsync(string email, CancellationToken ct)
-    {
-        var normalized = User.NormalizeEmail(email);
-        return WithRoles.FirstOrDefaultAsync(u => u.NormalizedEmail == normalized, ct);
-    }
+    private static readonly CompiledQuery<Func<AuthDbContext, string, CancellationToken, Task<User?>>> ByNormalizedEmail = new(() =>
+        EF.CompileAsyncQuery((AuthDbContext ctx, string normalized, CancellationToken _) => ctx.Users
+            .Include(u => u.Roles).ThenInclude(ur => ur.Role).ThenInclude(r => r!.Permissions)
+            .FirstOrDefault(u => u.NormalizedEmail == normalized)));
+
+    public Task<User?> FindByIdAsync(Guid id, CancellationToken ct) => ById.For(db)(db, id, ct);
+
+    public Task<User?> FindByIdReadOnlyAsync(Guid id, CancellationToken ct) => ByIdReadOnly.For(db)(db, id, ct);
+
+    public Task<User?> FindByEmailAsync(string email, CancellationToken ct) =>
+        ByNormalizedEmail.For(db)(db, User.NormalizeEmail(email), ct);
 
     public async Task<User?> FindByExternalLoginAsync(string provider, string providerKey, CancellationToken ct)
     {
@@ -72,8 +84,10 @@ internal sealed class RoleRepository(AuthDbContext db) : IRoleRepository
 
 internal sealed class RefreshTokenRepository(AuthDbContext db) : IRefreshTokenRepository
 {
-    public Task<RefreshToken?> FindByHashAsync(string tokenHash, CancellationToken ct) =>
-        db.RefreshTokens.FirstOrDefaultAsync(t => t.TokenHash == tokenHash, ct);
+    private static readonly CompiledQuery<Func<AuthDbContext, string, CancellationToken, Task<RefreshToken?>>> ByHash = new(() =>
+        EF.CompileAsyncQuery((AuthDbContext ctx, string hash, CancellationToken _) => ctx.RefreshTokens.FirstOrDefault(t => t.TokenHash == hash)));
+
+    public Task<RefreshToken?> FindByHashAsync(string tokenHash, CancellationToken ct) => ByHash.For(db)(db, tokenHash, ct);
 
     public async Task<IReadOnlyList<RefreshToken>> GetActiveByFamilyAsync(Guid familyId, DateTime nowUtc, CancellationToken ct) =>
         await db.RefreshTokens

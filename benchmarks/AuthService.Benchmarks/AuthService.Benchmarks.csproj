@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Benchmarks for the hot paths. Run from the repo root: dotnet run -c Release with this project (see README). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>false</IsTestProject>
+    <UserSecretsId>auth-service-shubham</UserSecretsId>
+    <NoWarn>$(NoWarn);CA1001;CA1515;CA1822;CA2000;CA1707;CA1063;CA1816;CA2234;CA1052</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="BenchmarkDotNet" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.UserSecrets" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/AuthService.Api/AuthService.Api.csproj" />
+  </ItemGroup>
+</Project>

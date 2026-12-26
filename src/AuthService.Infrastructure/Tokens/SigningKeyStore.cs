@@ -42,6 +42,13 @@ public sealed class SigningKeyStore(
     public async Task<IReadOnlyList<JsonWebKey>> GetPublicJwksAsync(CancellationToken ct) =>
         (await GetSnapshotAsync(ct)).PublicJwks;
 
+    /// <summary>
+    /// The JWKS response, serialized once per key snapshot (not once per request), with a strong ETag so clients can
+    /// revalidate with If-None-Match and get a 304 without a body.
+    /// </summary>
+    public async Task<JwksDocument> GetPublicJwksDocumentAsync(CancellationToken ct) =>
+        (await GetSnapshotAsync(ct)).PublicJwksDocument;
+
     /// <summary>Drops the in-memory cache.</summary>
     public void Invalidate() => _snapshot = null;
 
@@ -167,7 +174,7 @@ public sealed class SigningKeyStore(
             jwks.Add(jwk);
         }
 
-        return new KeySnapshot(now, signing, validation, jwks);
+        return new KeySnapshot(now, signing, validation, jwks, JwksDocument.Create(jwks));
     }
 
     internal static string ComputeKeyId(RSA rsa)
@@ -186,5 +193,49 @@ public sealed class SigningKeyStore(
         DateTime LoadedAtUtc,
         SigningCredentials Signing,
         IReadOnlyList<SecurityKey> ValidationKeys,
-        IReadOnlyList<JsonWebKey> PublicJwks);
+        IReadOnlyList<JsonWebKey> PublicJwks,
+        JwksDocument PublicJwksDocument);
+}
+
+/// <summary>A ready-to-send JWKS body (UTF-8 JSON) and its ETag.</summary>
+public sealed class JwksDocument
+{
+    private JwksDocument(byte[] utf8Json, string etag)
+    {
+        Utf8Json = utf8Json;
+        ETag = etag;
+    }
+
+    public byte[] Utf8Json { get; }
+
+    /// <summary>Strong ETag: a hash of the exact bytes, so it changes whenever a key is added or removed.</summary>
+    public string ETag { get; }
+
+    public static JwksDocument Create(IReadOnlyList<JsonWebKey> keys)
+    {
+        using var buffer = new MemoryStream();
+        using (var json = new System.Text.Json.Utf8JsonWriter(buffer))
+        {
+            json.WriteStartObject();
+            json.WriteStartArray("keys");
+            foreach (var key in keys)
+            {
+                json.WriteStartObject();
+                json.WriteString("kty", key.Kty);
+                json.WriteString("use", key.Use);
+                json.WriteString("alg", key.Alg);
+                json.WriteString("kid", key.Kid);
+                json.WriteString("n", key.N);
+                json.WriteString("e", key.E);
+                json.WriteEndObject();
+            }
+
+            json.WriteEndArray();
+            json.WriteEndObject();
+        }
+
+        var bytes = buffer.ToArray();
+        var etag = "\"" + Base64UrlEncoder.Encode(SHA256.HashData(bytes).AsSpan(0, 16).ToArray()) + "\"";
+        return new JwksDocument(bytes, etag);
+    }
 }

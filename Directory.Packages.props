@@ -24,6 +24,8 @@
     <!-- Security pin: IdentityModel 8.25 pulls Microsoft.Bcl.Cryptography 10.0.2, affected by GHSA-jhxf-6qff-p2jg (fixed in 10.0.16). -->
     <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
     <PackageVersion Include="MailKit" Version="5.0.0" />
+    <!-- Resilience: short in-process retries + per-attempt timeout for outbox deliveries. -->
+    <PackageVersion Include="Polly.Core" Version="8.6.5" />
     <!-- API -->
     <PackageVersion Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.16" />
     <PackageVersion Include="Microsoft.AspNetCore.Authentication.Google" Version="10.0.16" />
@@ -38,6 +40,8 @@
     <PackageVersion Include="OpenTelemetry.Instrumentation.Http" Version="1.21.0" />
     <PackageVersion Include="OpenTelemetry.Instrumentation.Runtime" Version="1.21.0" />
     <PackageVersion Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.21.0" />
+    <!-- Benchmarks -->
+    <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />
     <!-- Tests -->
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
     <PackageVersion Include="xunit" Version="2.9.3" />

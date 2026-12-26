@@ -8,7 +8,7 @@ public sealed class UserProfileService(IUserRepository users)
 {
     public async Task<Result<UserProfileResponse>> GetAsync(Guid userId, CancellationToken ct)
     {
-        var user = await users.FindByIdAsync(userId, ct);
+        var user = await users.FindByIdReadOnlyAsync(userId, ct);
         if (user is null)
         {
             return Errors.UserNotFound;

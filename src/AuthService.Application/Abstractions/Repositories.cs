@@ -9,6 +9,10 @@ public interface IUserRepository
 {
     /// <summary>Loads the user with roles and permissions.</summary>
     Task<User?> FindByIdAsync(Guid id, CancellationToken ct);
+
+    /// <summary>Same as <see cref="FindByIdAsync"/> but not tracked: for read-only paths (profile) that never save.</summary>
+    Task<User?> FindByIdReadOnlyAsync(Guid id, CancellationToken ct);
+
     Task<User?> FindByEmailAsync(string email, CancellationToken ct);
     Task<User?> FindByExternalLoginAsync(string provider, string providerKey, CancellationToken ct);
     Task<IReadOnlyList<ExternalLogin>> GetExternalLoginsAsync(Guid userId, CancellationToken ct);
