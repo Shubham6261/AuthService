@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Threading.RateLimiting;
 using AuthService.Api.Configuration;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Mvc;
 
 namespace AuthService.Api.Security;
@@ -16,21 +17,30 @@ public static class AuthRateLimitRules
     public const string ForgotPassword = "forgot-password";
     public const string Token = "token";
 }
+/// <summary>One fixed-window counter that applies to a request: its key, how many requests it allows and the window.</summary>
+public readonly record struct RateLimitWindow(string Key, int PermitLimit, TimeSpan Window);
 
 /// <summary>
-/// Rate limiting with ASP.NET Core's built-in RateLimiter. Three limiters are chained, all must allow a request:
+/// Rate limiting with ASP.NET Core's built-in RateLimiter. Up to three fixed windows apply, all must allow a request:
 /// 1. a global per-IP limit for the whole API;
 /// 2. a per-IP limit for the sensitive endpoint (login/register/forgot-password/token);
 /// 3. a per-email limit for the same endpoint, so one account cannot be attacked from many IPs.
-/// Limits are per instance (in memory). With N instances the effective limit is about N times higher; account
-/// lockout (stored in the database) is the global backstop. See README "Scaling".
+/// Store "Memory" (default): the counters are per instance; with N instances the effective limit is about N times
+/// higher and account lockout (in the database) is the global backstop. Store "Redis": the counters live in Redis and
+/// are shared by every instance (<see cref="DistributedRateLimiter"/>), with the in-memory limits as the fallback
+/// while Redis is unreachable. See README "Scaling".
 /// </summary>
 public static class RateLimitingSetup
 {
     public const string EmailItemKey = "__ratelimit_email";
 
-    public static IServiceCollection AddAuthRateLimiting(this IServiceCollection services, RateLimitingOptions options)
+    public static IServiceCollection AddAuthRateLimiting(this IServiceCollection services, RateLimitingOptions options, bool redisConfigured)
     {
+        if (options.Enabled && options.Store == RateLimitStore.Redis && !redisConfigured)
+        {
+            throw new InvalidOperationException("RateLimiting:Store is Redis but ConnectionStrings:Redis is empty. Set the Redis connection string or use Store=Memory.");
+        }
+
         services.AddRateLimiter(limiter =>
         {
             limiter.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -50,45 +60,69 @@ public static class RateLimitingSetup
                 await context.HttpContext.Response.WriteAsJsonAsync(problem, (JsonSerializerOptions?)null, "application/problem+json", ct);
             };
 
-            if (!options.Enabled)
+            if (options.Enabled && options.Store == RateLimitStore.Memory)
             {
-                return;
+                limiter.GlobalLimiter = CreateInMemoryLimiter(options);
             }
-
-            limiter.GlobalLimiter = PartitionedRateLimiter.CreateChained(
-                PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
-                    RateLimitPartition.GetFixedWindowLimiter("global:" + ClientIp(ctx), _ => Window(options.GlobalPerIpPerMinute, 60))),
-                PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
-                {
-                    var rule = RuleFor(ctx, options, out var name);
-                    return rule is null
-                        ? RateLimitPartition.GetNoLimiter("none")
-                        : RateLimitPartition.GetFixedWindowLimiter($"{name}:ip:{ClientIp(ctx)}", _ => Window(rule.PerIpPermitLimit, rule.WindowSeconds));
-                }),
-                PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
-                {
-                    var rule = RuleFor(ctx, options, out var name);
-                    return rule is null || ctx.Items[EmailItemKey] is not string email
-                        ? RateLimitPartition.GetNoLimiter("none")
-                        : RateLimitPartition.GetFixedWindowLimiter($"{name}:email:{email}", _ => Window(rule.PerEmailPermitLimit, rule.WindowSeconds));
-                }));
         });
+
+        if (options.Enabled && options.Store == RateLimitStore.Redis)
+        {
+            services.AddSingleton<IRateLimitCounterStore, RedisRateLimitCounterStore>();
+            services.AddOptions<RateLimiterOptions>().Configure<IServiceProvider>((limiter, sp) =>
+                limiter.GlobalLimiter = new DistributedRateLimiter(
+                    sp.GetRequiredService<IRateLimitCounterStore>(),
+                    CreateInMemoryLimiter(options),
+                    options,
+                    sp.GetRequiredService<TimeProvider>(),
+                    sp.GetRequiredService<ILogger<DistributedRateLimiter>>()));
+        }
 
         return services;
     }
 
-    private static FixedWindowRateLimiterOptions Window(int permits, int seconds) => new()
-    {
-        PermitLimit = permits,
-        Window = TimeSpan.FromSeconds(seconds),
-        QueueLimit = 0,
-        AutoReplenishment = true,
-    };
+    /// <summary>The per-instance limiter: one fixed-window limiter per window key, chained so all must allow.</summary>
+    public static PartitionedRateLimiter<HttpContext> CreateInMemoryLimiter(RateLimitingOptions options) =>
+        PartitionedRateLimiter.CreateChained(
+            PartitionedRateLimiter.Create<HttpContext, string>(ctx => Partition(GlobalWindow(ctx, options))),
+            PartitionedRateLimiter.Create<HttpContext, string>(ctx => Partition(RuleWindows(ctx, options).Ip)),
+            PartitionedRateLimiter.Create<HttpContext, string>(ctx => Partition(RuleWindows(ctx, options).Email)));
 
-    private static RateLimitRule? RuleFor(HttpContext ctx, RateLimitingOptions options, out string name)
+    /// <summary>Every window that applies to this request (global first). Used by the Redis limiter.</summary>
+    public static IReadOnlyList<RateLimitWindow> WindowsFor(HttpContext ctx, RateLimitingOptions options)
     {
-        name = ctx.GetEndpoint()?.Metadata.GetMetadata<AuthRateLimitMetadata>()?.Rule ?? string.Empty;
-        return name switch
+        var (ip, email) = RuleWindows(ctx, options);
+        var windows = new List<RateLimitWindow>(3) { GlobalWindow(ctx, options) };
+        if (ip is { } ipWindow)
+        {
+            windows.Add(ipWindow);
+        }
+
+        if (email is { } emailWindow)
+        {
+            windows.Add(emailWindow);
+        }
+
+        return windows;
+    }
+
+    private static RateLimitPartition<string> Partition(RateLimitWindow? window) => window is { } w
+        ? RateLimitPartition.GetFixedWindowLimiter(w.Key, _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = w.PermitLimit,
+            Window = w.Window,
+            QueueLimit = 0,
+            AutoReplenishment = true,
+        })
+        : RateLimitPartition.GetNoLimiter("none");
+
+    private static RateLimitWindow GlobalWindow(HttpContext ctx, RateLimitingOptions options) =>
+        new("global:" + ClientIp(ctx), options.GlobalPerIpPerMinute, TimeSpan.FromMinutes(1));
+
+    private static (RateLimitWindow? Ip, RateLimitWindow? Email) RuleWindows(HttpContext ctx, RateLimitingOptions options)
+    {
+        var name = ctx.GetEndpoint()?.Metadata.GetMetadata<AuthRateLimitMetadata>()?.Rule ?? string.Empty;
+        RateLimitRule? rule = name switch
         {
             AuthRateLimitRules.Login => options.Login,
             AuthRateLimitRules.Register => options.Register,
@@ -96,6 +130,17 @@ public static class RateLimitingSetup
             AuthRateLimitRules.Token => options.Token,
             _ => null,
         };
+        if (rule is null)
+        {
+            return (null, null);
+        }
+
+        var window = TimeSpan.FromSeconds(rule.WindowSeconds);
+        var ip = new RateLimitWindow($"{name}:ip:{ClientIp(ctx)}", rule.PerIpPermitLimit, window);
+        RateLimitWindow? email = ctx.Items[EmailItemKey] is string normalizedEmail
+            ? new RateLimitWindow($"{name}:email:{normalizedEmail}", rule.PerEmailPermitLimit, window)
+            : null;
+        return (ip, email);
     }
 
     private static string ClientIp(HttpContext ctx) => ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown";

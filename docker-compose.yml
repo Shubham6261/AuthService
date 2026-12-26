@@ -13,6 +13,8 @@ services:
       ConnectionStrings__Database: "Server=sqlserver,1433;Database=AuthService;User Id=sa;TrustServerCertificate=True;Encrypt=True"
       Database__Password: "${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD in .env}"
       ConnectionStrings__Redis: "redis:6379,abortConnect=false"
+      # Rate-limit counters shared through Redis (falls back to in-memory limits if Redis is down).
+      RateLimiting__Store: Redis
       Database__Provider: SqlServer
       Database__MigrateOnStartup: "true"
       Mongo__ConnectionString: "mongodb://mongo:27017"

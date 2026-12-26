@@ -47,7 +47,7 @@ public static class ApiServiceCollectionExtensions
         AddAuthentication(services, configuration);
 
         var rateLimiting = configuration.GetSection(RateLimitingOptions.SectionName).Get<RateLimitingOptions>() ?? new RateLimitingOptions();
-        services.AddAuthRateLimiting(rateLimiting);
+        services.AddAuthRateLimiting(rateLimiting, redisConfigured: !string.IsNullOrWhiteSpace(configuration.GetConnectionString("Redis")));
 
         // CORS: bearer tokens (not cookies) are used, so credentials are not allowed.
         var cors = configuration.GetSection(CorsOptions.SectionName).Get<CorsOptions>() ?? new CorsOptions();

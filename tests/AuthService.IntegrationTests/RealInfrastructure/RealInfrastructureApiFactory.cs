@@ -7,8 +7,9 @@ using MongoDB.Driver;
 namespace AuthService.IntegrationTests.RealInfrastructure;
 
 /// <summary>
-/// The real API on the real stores: SQL Server (migrations applied on startup) for users/tokens/roles and MongoDB for
-/// audit events. Every fixture uses its own throw-away databases, which are dropped afterwards.
+/// The real API on the real stores: SQL Server (migrations applied on startup) for users/tokens/roles, MongoDB for
+/// audit events and Redis for the token denylist and the shared rate-limit counters. Every fixture uses its own
+/// throw-away databases (dropped afterwards) and its own Redis key prefix (the counters expire on their own).
 /// </summary>
 public sealed class RealInfrastructureApiFactory : AuthApiFactory
 {
@@ -29,6 +30,9 @@ public sealed class RealInfrastructureApiFactory : AuthApiFactory
             settings["Mongo:ConnectionString"] = RealInfrastructure.MongoConnectionString;
             settings["Mongo:Database"] = MongoDatabaseName;
             settings["Mongo:AuditRetentionDays"] = "90";
+            settings["ConnectionStrings:Redis"] = RealInfrastructure.RedisConnectionString;
+            settings["RateLimiting:Store"] = "Redis";
+            settings["RateLimiting:RedisKeyPrefix"] = $"authservice-it:{_suffix}:";
             return settings;
         }
     }

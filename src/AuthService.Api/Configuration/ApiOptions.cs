@@ -39,12 +39,38 @@ public sealed class RateLimitRule
     public int WindowSeconds { get; set; } = 60;
 }
 
+public enum RateLimitStore
+{
+    Memory,
+    Redis,
+}
+
 /// <summary>Section: "RateLimiting".</summary>
 public sealed class RateLimitingOptions
 {
     public const string SectionName = "RateLimiting";
 
     public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// Where the counters live. <see cref="RateLimitStore.Memory"/> (default): per instance. <see cref="RateLimitStore.Redis"/>:
+    /// shared by every instance through Redis (needs ConnectionStrings:Redis); falls back to the in-memory limits while
+    /// Redis is unreachable.
+    /// </summary>
+    public RateLimitStore Store { get; set; } = RateLimitStore.Memory;
+
+    /// <summary>Prefix of the Redis counter keys, so several services can share one Redis.</summary>
+    [Required]
+    [MinLength(1)]
+    public string RedisKeyPrefix { get; set; } = "authservice:rl:";
+
+    /// <summary>How long one Redis check may take before the request falls back to the in-memory limits.</summary>
+    [Range(10, 10000)]
+    public int RedisTimeoutMilliseconds { get; set; } = 250;
+
+    /// <summary>After a Redis failure, use the in-memory limits for this long before trying Redis again.</summary>
+    [Range(1, 3600)]
+    public int RedisRetryAfterFailureSeconds { get; set; } = 15;
 
     public RateLimitRule Login { get; set; } = new() { PerIpPermitLimit = 20, PerEmailPermitLimit = 10, WindowSeconds = 60 };
     public RateLimitRule Register { get; set; } = new() { PerIpPermitLimit = 10, PerEmailPermitLimit = 3, WindowSeconds = 300 };

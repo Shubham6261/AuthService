@@ -117,7 +117,7 @@ public sealed class RealInfrastructureTests(RealInfrastructureApiFactory factory
     }
 
     [RealInfrastructureFact]
-    public async Task Readiness_reports_SQL_Server_and_MongoDB_healthy()
+    public async Task Readiness_reports_SQL_Server_MongoDB_and_Redis_healthy()
     {
         var response = await _client.GetAsync(new Uri("/health/ready", UriKind.Relative));
         response.StatusCode.ShouldBe(HttpStatusCode.OK);
@@ -125,7 +125,7 @@ public sealed class RealInfrastructureTests(RealInfrastructureApiFactory factory
         json.GetProperty("status").GetString().ShouldBe("Healthy");
         json.GetProperty("checks").EnumerateArray()
             .ToDictionary(c => c.GetProperty("name").GetString()!, c => c.GetProperty("status").GetString())
-            .ShouldBe(new Dictionary<string, string?> { ["database"] = "Healthy", ["mongodb"] = "Healthy" });
+            .ShouldBe(new Dictionary<string, string?> { ["database"] = "Healthy", ["redis"] = "Healthy", ["mongodb"] = "Healthy" });
     }
 
     [RealInfrastructureFact]
